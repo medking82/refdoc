@@ -344,9 +344,16 @@ fn trim_to_budget(out: &mut Value, chars: usize) {
     }
     let each = (chars / hits.len()).max(160);
     for h in hits.iter_mut() {
-        // Examples share the snippet's allowance: keep whole blocks while they fit.
+        let mut used = 0;
+        if let Some(text) = h["snippet"].as_str() {
+            used = text.chars().count().min(each);
+            if text.chars().count() > each {
+                let cut: String = text.chars().take(each).collect();
+                h["snippet"] = json!(format!("{} …", cut.trim_end()));
+            }
+        }
+        // Examples get what the snippet left of this hit's allowance: whole blocks while they fit.
         if let Some(list) = h.get_mut("examples").and_then(Value::as_array_mut) {
-            let mut used = 0;
             list.retain(|e| {
                 used += e["code"].as_str().map_or(0, |c| c.chars().count());
                 used <= each
@@ -356,18 +363,13 @@ fn trim_to_budget(out: &mut Value, chars: usize) {
             }
         }
     }
-    for h in hits {
-        if let Some(s) = h["snippet"].as_str() {
-            if s.chars().count() > each {
-                let cut: String = s.chars().take(each).collect();
-                h["snippet"] = json!(format!("{} …", cut.trim_end()));
-            }
-        }
-    }
 }
 
 /// Cross-product search without the ranked index: exact search per product, in product order.
 fn search_multi_legacy(q: &Query, path: &Path) -> Result<Value> {
+    if !path.exists() {
+        return Ok(json!({"status": "not_indexed", "hits": []}));
+    }
     let products: Vec<String> = if q.products.is_empty() {
         CATALOGS.iter().map(|(p, _)| p.to_string()).collect()
     } else {

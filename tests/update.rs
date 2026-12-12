@@ -555,3 +555,18 @@ fn hourly_check_only_flags_changed_catalogs() {
     .unwrap()
     .is_empty());
 }
+
+#[test]
+fn catalog_state_needs_a_fully_clean_sync() {
+    use refdoc::update::sync_is_clean;
+    use serde_json::json;
+    assert!(sync_is_clean(&json!({"errors": {}})));
+    assert!(
+        !sync_is_clean(&json!({"errors": {"https://x/a.md": "HTTP 500"}})),
+        "page errors: retry next hour"
+    );
+    assert!(
+        !sync_is_clean(&json!({"errors": {}, "interrupted": true})),
+        "429: retry next hour"
+    );
+}

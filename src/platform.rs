@@ -77,7 +77,8 @@ pub fn ro_uri(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
     let mut out = String::from("file:");
-    if !raw.starts_with('/') {
+    let b = raw.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         out.push_str("///"); // drive letter: file:///C:/...
     }
     for c in raw.chars() {
@@ -106,6 +107,11 @@ mod tests {
         assert_eq!(
             ro_uri(Path::new(r"\\?\C:\Users\x\o.sqlite")),
             "file:///C:/Users/x/o.sqlite?mode=ro"
+        );
+        assert_eq!(
+            ro_uri(Path::new(".cache/x/o.sqlite")),
+            "file:.cache/x/o.sqlite?mode=ro",
+            "a relative path stays relative"
         );
     }
 }

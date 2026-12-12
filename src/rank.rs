@@ -362,12 +362,7 @@ fn run_phrase(
             .count() as f64;
         c.score = rough + 3.0 * m / a.groups.len().max(1) as f64;
     }
-    pre.sort_by(|x, y| {
-        y.score
-            .partial_cmp(&x.score)
-            .unwrap()
-            .then(x.rowid.cmp(&y.rowid))
-    });
+    pre.sort_by(|x, y| y.score.total_cmp(&x.score).then(x.rowid.cmp(&y.rowid)));
     pre.truncate(PRELIM);
     let mut list: Vec<(Cand, Doc)> = pre
         .into_iter()
@@ -381,8 +376,7 @@ fn run_phrase(
     }
     list.sort_by(|x, y| {
         y.0.score
-            .partial_cmp(&x.0.score)
-            .unwrap()
+            .total_cmp(&x.0.score)
             .then(x.0.rowid.cmp(&y.0.rowid))
     });
     let verbatim = |c: &Cand, d: &Doc| {
@@ -625,11 +619,7 @@ pub fn search_multi(q: &Query, path: &Path) -> Result<Option<Value>> {
     // Deterministic order before the stable score sort: catalog order.
     found.sort_by_key(|(p, _)| CATALOGS.iter().position(|(c, _)| c == p));
     let best = |ph: &ProductHits| ph.hits.iter().map(|h| h.score).fold(f64::MIN, f64::max);
-    found.sort_by(|a, b| {
-        best(&b.1)
-            .partial_cmp(&best(&a.1))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    found.sort_by(|a, b| best(&b.1).total_cmp(&best(&a.1)));
     found.truncate(4);
     let mut hits: Vec<Hit> = Vec::new();
     let mut sync_errors = 0;
@@ -640,11 +630,7 @@ pub fn search_multi(q: &Query, path: &Path) -> Result<Option<Value>> {
             hits.push(h);
         }
     }
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut seen = HashSet::new();
     hits.retain(|h| seen.insert(h.url.clone()));
     hits.truncate(q.limit as usize);

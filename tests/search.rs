@@ -286,9 +286,31 @@ mod ranked {
         );
         assert_eq!(hit["examples"][1]["lang"], "");
         assert_eq!(hit["examples"][1]["code"], "npm run build");
+        // A token budget covers the snippet and the examples together.
+        let mut tight = q("revalidateTag", &[]);
+        tight.max_tokens = Some(100); // about 400 characters for the single hit
+        let out = search(&tight, &path).unwrap();
+        let h = &out["hits"][0];
+        let code: usize = h["examples"].as_array().map_or(0, |l| {
+            l.iter()
+                .map(|e| e["code"].as_str().unwrap().chars().count())
+                .sum()
+        });
+        assert!(
+            h["snippet"].as_str().unwrap().chars().count() - 2 + code <= 400,
+            "{out}"
+        );
         // No code in the section: no field at all.
         let plain = search(&q("Caching overview", &[]), &path).unwrap();
         assert!(plain["hits"][0].get("examples").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn cross_product_without_database_is_not_indexed() {
+        let mut query = q("x", &[]);
+        query.product = String::new();
+        let out = search(&query, &PathBuf::from("/nonexistent/official.sqlite")).unwrap();
+        assert_eq!(out["status"], "not_indexed");
     }
 
     #[test]

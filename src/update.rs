@@ -1134,6 +1134,11 @@ fn record(dir: &Path, url: &str, reply: &Result<Reply>) {
     }
 }
 
+/// A sync whose catalog state may be stored: no catalog or page error and not interrupted by 429.
+pub fn sync_is_clean(report: &Value) -> bool {
+    report["errors"].as_object().is_some_and(|e| e.is_empty()) && report["interrupted"] != true
+}
+
 /// `refdoc update`: sync the selected sites (six in parallel), then rebuild the index.
 /// Returns `false` when any site reported an error.
 pub fn run(
@@ -1239,7 +1244,7 @@ pub fn run(
                     match sync(site, path, &fetch, failed_only, true) {
                         Ok(r) => {
                             let errs = r["errors"].as_object().cloned().unwrap_or_default();
-                            if !errs.contains_key(catalog_of(site)) {
+                            if sync_is_clean(&r) {
                                 synced_ok.lock().unwrap().push(site.to_string());
                             }
                             let mut line = r.clone();

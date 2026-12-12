@@ -323,7 +323,17 @@ pub fn supplement(cfg: &Config, options: &Value, remote: Option<Remote>) -> Resu
 
     let db = open_db(cfg)?;
     let lock = crate::platform::lock_file(&cfg.cache.join("gate.lock"))?;
-    if !crate::platform::try_lock(&lock)? {
+    // Concurrent agents usually hold the lock only for a fast local check: wait up to 3 s before
+    // answering busy (a hub call can hold it longer; then busy is the right answer).
+    let mut locked = crate::platform::try_lock(&lock)?;
+    for _ in 0..60 {
+        if locked {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        locked = crate::platform::try_lock(&lock)?;
+    }
+    if !locked {
         return Ok(json!({"status": "busy", "retry": false}));
     }
     let row: Option<String> = db

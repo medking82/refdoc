@@ -1013,6 +1013,24 @@ fn daily_budget_is_ten_calls_per_utc_day() {
 }
 
 #[test]
+fn short_contention_waits_instead_of_answering_busy() {
+    let fx = Fx::new("contention");
+    let token = fx.receipt("uniqueSymbol");
+    let lock = refdoc::platform::lock_file(&fx.cfg.cache.join("gate.lock")).unwrap();
+    fs4::FileExt::lock(&lock).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(lock);
+    });
+    let hub = Hub::always(id_reply("/example/foo"));
+    assert_eq!(
+        fx.ask(&hub, with(json!({"receipt": token}))).unwrap()["status"],
+        "supplemental"
+    );
+    release.join().unwrap();
+}
+
+#[test]
 fn concurrent_call_returns_busy_and_keeps_the_receipt() {
     let fx = Fx::new("busy");
     let token = fx.receipt("uniqueSymbol");
