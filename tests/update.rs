@@ -1,8 +1,8 @@
 //! Behavior port of magpie-docs `test_reference.py` and `test_manuals.py` (updater side).
 
 use refdoc::update::{
-    links, next_pages, normalize, python_pages, rebuild, status, sync_site, HttpError, Reply,
-    CATALOG_URLS,
+    catalog_changes, links, next_pages, normalize, python_pages, rebuild, save_catalog_state,
+    status, sync_site, HttpError, Reply, CATALOG_URLS,
 };
 use refdoc::{search_legacy, Query};
 use serde_json::Value;
@@ -504,4 +504,54 @@ fn hostile_tags_do_not_panic_or_stall() {
             t.elapsed()
         );
     }
+}
+
+#[test]
+fn hourly_check_only_flags_changed_catalogs() {
+    let path = tmp("hourly");
+    let jev = Jev::new();
+    jev.sync(&path); // creates the database
+    let sent = Mutex::new(Vec::new());
+    let body = Mutex::new(format!("- [Noul]({URL})"));
+    let fetch = |url: &str, etag: &str, _: &str| -> anyhow::Result<Reply> {
+        sent.lock()
+            .unwrap()
+            .push((url.to_string(), etag.to_string()));
+        if url != catalog("jev") {
+            return Err(HttpError(404).into());
+        }
+        if etag == "e1"
+            && body.lock().unwrap().contains("Noul")
+            && !body.lock().unwrap().contains("Score")
+        {
+            return Ok(None); // 304
+        }
+        ok(&body.lock().unwrap(), "e1")
+    };
+    let only_jev = ["jev".to_string()];
+    // No stored state: changed.
+    let changes = catalog_changes(&path, &fetch, &only_jev).unwrap();
+    assert_eq!(
+        changes.iter().map(|c| c.site.as_str()).collect::<Vec<_>>(),
+        ["jev"]
+    );
+    save_catalog_state(&path, &changes).unwrap();
+    // Same catalog: the stored ETag is sent and a 304 means unchanged.
+    assert!(catalog_changes(&path, &fetch, &only_jev)
+        .unwrap()
+        .is_empty());
+    assert_eq!(sent.lock().unwrap().last().unwrap().1, "e1");
+    // New content: changed again (ETag ignored because the body differs).
+    body.lock()
+        .unwrap()
+        .push_str(&format!("\n- [Score]({})", URL.replace("noul", "score")));
+    assert_eq!(catalog_changes(&path, &fetch, &only_jev).unwrap().len(), 1);
+    // A fetch error is not a change (the daily run reports it).
+    assert!(catalog_changes(
+        &path,
+        &|_: &str, _: &str, _: &str| Err(HttpError(500).into()),
+        &only_jev
+    )
+    .unwrap()
+    .is_empty());
 }

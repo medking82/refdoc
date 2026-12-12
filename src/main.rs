@@ -262,6 +262,7 @@ async fn main() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("update") {
         let (mut sites, mut failed_only, mut index_only, mut show) =
             (Vec::new(), false, false, false);
+        let mut if_changed = false;
         let mut it = args.iter().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -273,6 +274,7 @@ async fn main() -> anyhow::Result<()> {
                 "--failed-only" => failed_only = true,
                 "--index-only" => index_only = true,
                 "--status" => show = true,
+                "--if-changed" => if_changed = true,
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
@@ -283,8 +285,10 @@ async fn main() -> anyhow::Result<()> {
             );
             return Ok(());
         }
-        let ok = refdoc::update::run(&default_db(), &sites, failed_only, index_only)?;
-        println!("indexed {} sections", index::build(&default_db())?);
+        let ok = refdoc::update::run(&default_db(), &sites, failed_only, index_only, if_changed)?;
+        if !index::ready_uncached(&default_db()) {
+            println!("indexed {} sections", index::build(&default_db())?);
+        }
         std::process::exit(if ok { 0 } else { 1 });
     }
     if args.first().map(String::as_str) == Some("index") {

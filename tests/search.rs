@@ -123,6 +123,17 @@ fn identifier_must_appear_verbatim() {
     assert_eq!(hits[0]["title"], "revalidatePath");
 }
 
+#[test]
+fn python_literal_blocks_are_examples() {
+    let text = "Supplied using the prog= argument:\n\n   >>> parser = argparse.ArgumentParser(prog='myprogram')\n   >>> parser.print_help()\n   usage: myprogram [-h]\n\nNote that the program name follows.";
+    let ex = refdoc::examples_for("https://docs.python.org/3.15/library/argparse.html", text);
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0].lang, "pycon");
+    assert_eq!(ex[0].code, ">>> parser = argparse.ArgumentParser(prog='myprogram')\n>>> parser.print_help()\nusage: myprogram [-h]");
+    // Other sites keep fence-only extraction: an indented list is not code.
+    assert!(refdoc::examples_for("https://nextjs.org/docs/x", text).is_empty());
+}
+
 mod ranked {
     use super::*;
     use refdoc::index;
@@ -245,6 +256,39 @@ mod ranked {
         assert!(search(&query, &path).is_err());
         query.products = vec!["nope".into()];
         assert!(search(&query, &path).is_err());
+    }
+
+    #[test]
+    fn hits_carry_code_examples_from_the_matched_section() {
+        let path = fixture("ex1");
+        let db = Connection::open(&path).unwrap();
+        let now = "2999-01-01T00:00:00+00:00";
+        let body = "Call revalidateTag after a mutation.\n```ts\nimport { revalidateTag } from 'next/cache'\nrevalidateTag('posts')\n```\nPlain text.\n```\nnpm run build\n```";
+        db.execute("INSERT INTO pages(rowid,url,site,digest,body,checked,changed,listed) VALUES(30,'https://nextjs.org/docs/revalidateTag','nextjs','d30',?,?,?,1)", (body, now, now)).unwrap();
+        db.execute("INSERT INTO indexed VALUES(30,'d30',?,?)", (now, now))
+            .unwrap();
+        db.execute(
+            "INSERT INTO parts VALUES('revalidateTag','Usage',?,30,1)",
+            [body],
+        )
+        .unwrap();
+        db.execute("INSERT INTO blocks VALUES(30, last_insert_rowid())", [])
+            .unwrap();
+        drop(db);
+        index::build(&path).unwrap();
+        let out = search(&q("revalidateTag", &[]), &path).unwrap();
+        let hit = &out["hits"][0];
+        assert_eq!(hit["title"], "revalidateTag");
+        assert_eq!(hit["examples"][0]["lang"], "ts", "{out}");
+        assert_eq!(
+            hit["examples"][0]["code"],
+            "import { revalidateTag } from 'next/cache'\nrevalidateTag('posts')"
+        );
+        assert_eq!(hit["examples"][1]["lang"], "");
+        assert_eq!(hit["examples"][1]["code"], "npm run build");
+        // No code in the section: no field at all.
+        let plain = search(&q("Caching overview", &[]), &path).unwrap();
+        assert!(plain["hits"][0].get("examples").is_none(), "{plain}");
     }
 
     #[test]

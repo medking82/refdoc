@@ -711,7 +711,7 @@ pub fn status(path: &Path) -> Result<Value> {
         return Ok(json!({}));
     }
     let db = Connection::open_with_flags(
-        format!("file:{}?mode=ro", path.display()),
+        crate::platform::ro_uri(path),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )?;
     let mut out = Map::new();
@@ -1042,6 +1042,70 @@ pub fn rebuild(path: &Path) -> Result<usize> {
     Ok(dirty.len())
 }
 
+/// A site whose catalog differs from the stored state (`refdoc_catalogs`), with what to store
+/// once the site has been synced.
+#[derive(Debug, Clone)]
+pub struct CatalogChange {
+    pub site: String,
+    pub etag: String,
+    pub modified: String,
+    pub sha256: String,
+}
+
+fn catalog_table(db: &Connection) -> Result<()> {
+    // Extra table in the shared snapshot; the Python updater ignores it.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS refdoc_catalogs(site TEXT PRIMARY KEY, etag, modified, sha256)",
+    )?;
+    Ok(())
+}
+
+/// Cheap hourly check: one conditional request per catalog. Returns the sites whose catalog is new
+/// or changed; 304, an identical body or a fetch error count as unchanged.
+pub fn catalog_changes(path: &Path, fetch: Fetch, sites: &[String]) -> Result<Vec<CatalogChange>> {
+    let db = connect(path)?;
+    catalog_table(&db)?;
+    let selected: Vec<&str> = if sites.is_empty() {
+        CATALOG_URLS.iter().map(|(s, _)| *s).collect()
+    } else {
+        sites.iter().map(String::as_str).collect()
+    };
+    let mut out = Vec::new();
+    for site in selected {
+        let state: Option<(String, String, String)> = db
+            .query_row("SELECT coalesce(etag,''),coalesce(modified,''),coalesce(sha256,'') FROM refdoc_catalogs WHERE site=?", [site], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let (etag, modified, sha) = state.clone().unwrap_or_default();
+        // 304, an identical body and fetch errors (left to the daily run) are not changes.
+        if let Ok(Some((body, etag, modified))) = fetch(catalog_of(site), &etag, &modified) {
+            let digest = crate::archive::hex(&Sha256::digest(&body));
+            if state.is_none() || digest != sha {
+                out.push(CatalogChange {
+                    site: site.to_string(),
+                    etag,
+                    modified,
+                    sha256: digest,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn save_catalog_state(path: &Path, changes: &[CatalogChange]) -> Result<()> {
+    let db = connect(path)?;
+    catalog_table(&db)?;
+    for c in changes {
+        db.execute(
+            "INSERT OR REPLACE INTO refdoc_catalogs VALUES(?,?,?,?)",
+            (&c.site, &c.etag, &c.modified, &c.sha256),
+        )?;
+    }
+    Ok(())
+}
+
 /// Saves every response (after gunzip) so another implementation can replay the same run.
 fn record(dir: &Path, url: &str, reply: &Result<Reply>) {
     use std::io::Write;
@@ -1072,7 +1136,13 @@ fn record(dir: &Path, url: &str, reply: &Result<Reply>) {
 
 /// `refdoc update`: sync the selected sites (six in parallel), then rebuild the index.
 /// Returns `false` when any site reported an error.
-pub fn run(path: &Path, sites: &[String], failed_only: bool, index_only: bool) -> Result<bool> {
+pub fn run(
+    path: &Path,
+    sites: &[String],
+    failed_only: bool,
+    index_only: bool,
+    if_changed: bool,
+) -> Result<bool> {
     let lock_path = path.with_extension("lock");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1145,6 +1215,22 @@ pub fn run(path: &Path, sites: &[String], failed_only: bool, index_only: bool) -
         }
     }
     let any_error = std::sync::atomic::AtomicBool::new(false);
+    let changes = if if_changed {
+        let owned: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
+        let c = catalog_changes(path, &fetch, &owned)?;
+        selected.retain(|s| c.iter().any(|x| x.site == *s));
+        println!(
+            "changed catalogs: {}",
+            c.iter()
+                .map(|x| x.site.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        c
+    } else {
+        Vec::new()
+    };
+    let synced_ok = std::sync::Mutex::new(Vec::<String>::new());
     if !index_only {
         let queue = std::sync::Mutex::new(selected.into_iter());
         std::thread::scope(|s| {
@@ -1156,6 +1242,9 @@ pub fn run(path: &Path, sites: &[String], failed_only: bool, index_only: bool) -
                     match sync(site, path, &fetch, failed_only, true) {
                         Ok(r) => {
                             let errs = r["errors"].as_object().cloned().unwrap_or_default();
+                            if !errs.contains_key(catalog_of(site)) {
+                                synced_ok.lock().unwrap().push(site.to_string());
+                            }
                             let mut line = r.clone();
                             line["errors"] = json!(errs.len());
                             line["sample"] = json!(errs
@@ -1177,6 +1266,13 @@ pub fn run(path: &Path, sites: &[String], failed_only: bool, index_only: bool) -
             }
         });
     }
+    // Store catalog state only for sites that were synced, so a failed sync is retried next hour.
+    let ok_sites = synced_ok.into_inner().unwrap();
+    let done: Vec<CatalogChange> = changes
+        .into_iter()
+        .filter(|c| ok_sites.contains(&c.site))
+        .collect();
+    save_catalog_state(path, &done)?;
     println!("reindexed {}", rebuild(path)?);
     Ok(!any_error.into_inner())
 }

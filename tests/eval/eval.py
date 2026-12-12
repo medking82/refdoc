@@ -41,6 +41,8 @@ def run(binary, limit=5, split=None, auto=False):
         out = json.loads(p.stdout) if p.returncode == 0 else {'status': 'error', 'hits': []}
         urls = [h['url'] for h in out.get('hits', [])]
         rank = next((i + 1 for i, u in enumerate(urls) if any(e in u for e in c['expect'])), None) if c['expect'] else None
+        top = out.get('hits', [{}])[0] if out.get('hits') else {}
+        c['_examples'] = bool(top.get('examples'))
         rows.append((c, out.get('status'), rank))
     return rows
 
@@ -59,6 +61,8 @@ def report(rows):
     by = defaultdict(list)
     for c, r in pos:
         by[c['kind']].append((c, r))
+    api = [c for c, r in pos if c['kind'] in ('symbol', 'cli')]
+    lines.append(f'examples on top hit: all {sum(c["_examples"] for c, _ in pos)}/{len(pos)}, symbol+cli {sum(c["_examples"] for c in api)}/{len(api)}')
     for kind, sel in sorted(by.items()):
         lines.append(f'  {kind:8} n={len(sel):3} R@1={rec(1,sel):.2f} R@3={rec(3,sel):.2f} MRR={mrr(sel):.2f}')
     return '\n'.join(lines)

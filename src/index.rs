@@ -19,7 +19,7 @@ pub fn index_path(db: &Path) -> PathBuf {
 
 fn open_ro(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
-        format!("file:{}?mode=ro", path.display()),
+        crate::platform::ro_uri(path),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,

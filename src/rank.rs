@@ -406,6 +406,7 @@ fn run_phrase(
             continue;
         }
         let stale = c.error || !c.listed || c.expired || c.pending || report_failed;
+        let examples = page_examples(db, &c.url, &c.body, &a)?;
         hits.push(Hit {
             snippet: excerpt(&c.body, &a.hard, &a.tokens),
             url: c.url,
@@ -418,6 +419,7 @@ fn run_phrase(
             via,
             listed: c.listed,
             stale,
+            examples,
             product: None,
             score: c.score,
         });
@@ -428,9 +430,54 @@ fn run_phrase(
     Ok(hits)
 }
 
+/// Code blocks for a hit: the matched section first; otherwise the page's other sections that
+/// mention a query word (document order), so API pages whose examples sit under "Examples" still
+/// return them.
+fn page_examples(
+    db: &Connection,
+    url: &str,
+    section: &str,
+    a: &Analysis,
+) -> Result<Vec<crate::Example>> {
+    let own = crate::examples_for(url, section);
+    if !own.is_empty() {
+        return Ok(own);
+    }
+    let words: Vec<String> = a
+        .tokens
+        .iter()
+        .map(|t| t.to_lowercase())
+        .filter(|t| t.chars().count() >= 3 && !is_stop(t))
+        .collect();
+    if words.is_empty() {
+        return Ok(own);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT parts.body FROM pages p JOIN blocks b ON b.page=p.rowid JOIN parts ON parts.rowid=b.part \
+         WHERE p.url=? ORDER BY parts.line LIMIT 200",
+    )?;
+    let mut out = Vec::new();
+    for body in stmt.query_map([url], |r| r.get::<_, String>(0))? {
+        let body = body?;
+        let lower = body.to_lowercase();
+        if !words.iter().any(|w| lower.contains(w.as_str())) {
+            continue;
+        }
+        for e in crate::examples_for(url, &body) {
+            if out.len() < 3 && !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 fn open_ro(p: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
-        format!("file:{}?mode=ro", p.display()),
+        crate::platform::ro_uri(p),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,

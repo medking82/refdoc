@@ -51,3 +51,42 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Read-only SQLite URI for a path: `\\?\` verbatim prefixes removed, separators normalized and
+/// URI-special characters percent-encoded, so Windows and unusual Unix paths both open.
+pub fn ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+    let mut out = String::from("file:");
+    if !raw.starts_with('/') {
+        out.push_str("///"); // drive letter: file:///C:/...
+    }
+    for c in raw.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    out.push_str("?mode=ro");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ro_uri;
+    use std::path::Path;
+
+    #[test]
+    fn uris() {
+        assert_eq!(
+            ro_uri(Path::new("/a b/c?d#e%f.sqlite")),
+            "file:/a b/c%3fd%23e%25f.sqlite?mode=ro"
+        );
+        assert_eq!(
+            ro_uri(Path::new(r"\\?\C:\Users\x\o.sqlite")),
+            "file:///C:/Users/x/o.sqlite?mode=ro"
+        );
+    }
+}

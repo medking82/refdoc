@@ -84,12 +84,108 @@ pub struct Hit {
     pub via: &'static str,
     pub listed: bool,
     pub stale: bool,
+    /// Fenced code blocks of the matched section (ranked results only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<Example>,
     /// Set on cross-product results only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
     /// Ranking score used to merge products; not part of the output.
     #[serde(skip)]
     pub score: f64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Clone)]
+pub struct Example {
+    pub lang: String,
+    pub code: String,
+}
+
+/// Code blocks of a section; Python's text docs mark code by indentation, not fences.
+pub fn examples_for(url: &str, section: &str) -> Vec<Example> {
+    if url.starts_with("https://docs.python.org/") {
+        indented_examples(section)
+    } else {
+        examples(section)
+    }
+}
+
+/// reST literal blocks as rendered by Sphinx's text builder: a line ending in ':' then a blank
+/// line, then lines indented deeper than it. Doctest blocks get `pycon`.
+pub fn indented_examples(section: &str) -> Vec<Example> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let lines: Vec<&str> = section.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 < lines.len() && out.len() < 3 {
+        let head = lines[i];
+        if head.trim_end().ends_with(':')
+            && lines[i + 1].trim().is_empty()
+            && indent(lines[i + 2]) > indent(head)
+            && !lines[i + 2].trim().is_empty()
+        {
+            let base = indent(lines[i + 2]);
+            let mut j = i + 2;
+            let mut block = Vec::new();
+            while j < lines.len() && (lines[j].trim().is_empty() || indent(lines[j]) >= base) {
+                block.push(lines[j].get(base..).unwrap_or("").trim_end());
+                j += 1;
+            }
+            while block.last().is_some_and(|l| l.is_empty()) {
+                block.pop();
+            }
+            let code: String = block.join("\n").chars().take(1200).collect();
+            let lang = if code.starts_with(">>>") { "pycon" } else { "" };
+            out.push(Example {
+                lang: lang.into(),
+                code,
+            });
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Up to three fenced code blocks (``` or ~~~), each at most 1200 characters.
+pub fn examples(section: &str) -> Vec<Example> {
+    let mut out = Vec::new();
+    let mut open: Option<(String, String, Vec<&str>)> = None; // (fence, lang, lines)
+    for line in section.lines() {
+        let t = line.trim_start();
+        let fence: String = t.chars().take_while(|c| *c == '`' || *c == '~').collect();
+        let is_fence =
+            fence.len() >= 3 && fence.chars().all(|c| c == fence.chars().next().unwrap());
+        match &mut open {
+            Some((f, lang, lines)) => {
+                if is_fence && fence.starts_with(f.as_str()) && t[fence.len()..].trim().is_empty() {
+                    let code = lines.join("\n");
+                    if !code.trim().is_empty() && out.len() < 3 {
+                        let code: String = code.chars().take(1200).collect();
+                        out.push(Example {
+                            lang: std::mem::take(lang),
+                            code,
+                        });
+                    }
+                    open = None;
+                } else {
+                    lines.push(line);
+                }
+            }
+            None if is_fence => {
+                let lang = t[fence.len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| c == '{' || c == '}')
+                    .to_string();
+                open = Some((fence, lang, Vec::new()));
+            }
+            None => {}
+        }
+    }
+    out
 }
 
 pub fn default_db() -> PathBuf {
@@ -247,6 +343,19 @@ fn trim_to_budget(out: &mut Value, chars: usize) {
         return;
     }
     let each = (chars / hits.len()).max(160);
+    for h in hits.iter_mut() {
+        // Examples share the snippet's allowance: keep whole blocks while they fit.
+        if let Some(list) = h.get_mut("examples").and_then(Value::as_array_mut) {
+            let mut used = 0;
+            list.retain(|e| {
+                used += e["code"].as_str().map_or(0, |c| c.chars().count());
+                used <= each
+            });
+            if list.is_empty() {
+                h.as_object_mut().unwrap().remove("examples");
+            }
+        }
+    }
     for h in hits {
         if let Some(s) = h["snippet"].as_str() {
             if s.chars().count() > each {
@@ -297,7 +406,7 @@ pub fn search_legacy(q: &Query, path: &Path) -> Result<Value> {
     if !path.exists() {
         return Ok(json!({"status": "not_indexed", "hits": []}));
     }
-    let uri = format!("file:{}?mode=ro", path.display());
+    let uri = crate::platform::ro_uri(path);
     let db = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -379,6 +488,7 @@ pub fn search_legacy(q: &Query, path: &Path) -> Result<Value> {
                 via,
                 listed,
                 stale,
+                examples: vec![],
                 product: None,
                 score: 0.0,
             });

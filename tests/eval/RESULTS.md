@@ -38,3 +38,18 @@ keeps the best four and merges hits by one score (`tests/latency.py --auto` for 
 
 Gate: Recall@3 >= 0.90 with no false hits: met. Latency: median 22.5 ms, p90 32.9 ms (product given: 8.1 ms).
 Cross-product misses issue no Context7 receipt; the caller retries with one `product`.
+
+## P6.2 Code examples
+
+Ranked hits carry `examples` (language, code; at most three blocks of 1200 characters): fenced blocks of the
+matched section; if it has none, blocks from the page's other sections that mention a query word; Python's text
+docs use indented literal blocks (doctests get `pycon`). Retrieval metrics are unchanged.
+
+| examples on the top hit | all positive cases | symbol + cli cases |
+|---|---|---|
+| matched section only | 42/146 | 20/55 |
+| + same-page sections mentioning a query word | 108/146 | 37/55 |
+| + Python literal blocks | 121/146 | 42/55 |
+
+Latency with examples: median 8.7 ms (one product), 26.8 ms (cross-product). The Python literal-block test was
+written after the implementation, not before.
