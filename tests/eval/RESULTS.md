@@ -53,3 +53,23 @@ docs use indented literal blocks (doctests get `pycon`). Retrieval metrics are u
 
 Latency with examples: median 8.7 ms (one product), 26.8 ms (cross-product). The Python literal-block test was
 written after the implementation, not before.
+
+## P6.3 Cross-encoder reranking: rejected
+
+`tests/eval/rerank_experiment.py` reranked refdoc's top 10 (title / section / snippet) with BAAI/bge-reranker-v2-m3
+on an RTX 5080 (median 89 ms per query) and tuned a fused score (reranker + lambda / (1 + original rank)) on dev only.
+Results in `tests/eval/rerank_experiment.json`:
+
+| split | order | Recall@1 | Recall@3 | MRR |
+|---|---|---|---|---|
+| dev | refdoc | 0.863 | 0.959 | 0.904 |
+| dev | reranker only | 0.685 | 0.877 | 0.792 |
+| dev | fused, lambda 1 | 0.863 | 0.945 | 0.905 |
+| test | refdoc | 0.849 | 0.973 | 0.909 |
+| test | reranker only | 0.589 | 0.822 | 0.718 |
+| test | fused, lambda 1 | 0.822 | 0.945 | 0.886 |
+
+The gate required Recall@1 and MRR to improve on both splits; neither the reranker alone nor the fused score does,
+so no reranking was added to refdoc. Likely reasons: the snippets are 1,000-character excerpts that often omit the
+title context the cross-encoder needs, and many cases are exact API symbols where lexical title matching is already
+precise. The refdoc binary was rebuilt once during the run (a URI fix only; ranking unchanged).

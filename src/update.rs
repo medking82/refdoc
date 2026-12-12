@@ -1147,11 +1147,8 @@ pub fn run(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let lock = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&lock_path)?;
-    if fs4::FileExt::try_lock(&lock).is_err() {
+    let lock = crate::platform::lock_file(&lock_path)?;
+    if !crate::platform::try_lock(&lock)? {
         bail!("another update holds {}", lock_path.display());
     }
     drop(connect(path)?);

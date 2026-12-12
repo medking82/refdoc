@@ -1016,11 +1016,7 @@ fn daily_budget_is_ten_calls_per_utc_day() {
 fn concurrent_call_returns_busy_and_keeps_the_receipt() {
     let fx = Fx::new("busy");
     let token = fx.receipt("uniqueSymbol");
-    let lock = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(fx.cfg.cache.join("gate.lock"))
-        .unwrap();
+    let lock = refdoc::platform::lock_file(&fx.cfg.cache.join("gate.lock")).unwrap();
     fs4::FileExt::lock(&lock).unwrap();
     let hub = Hub::forbidden();
     let r = fx.ask(&hub, with(json!({"receipt": token}))).unwrap();
@@ -1032,11 +1028,8 @@ fn concurrent_call_returns_busy_and_keeps_the_receipt() {
         "supplemental"
     );
     // Nothing is left locked afterwards.
-    let again = fs::OpenOptions::new()
-        .append(true)
-        .open(fx.cfg.cache.join("gate.lock"))
-        .unwrap();
-    assert!(fs4::FileExt::try_lock(&again).is_ok());
+    let again = refdoc::platform::lock_file(&fx.cfg.cache.join("gate.lock")).unwrap();
+    assert!(refdoc::platform::try_lock(&again).unwrap());
     let _ = &fx.home;
 }
 

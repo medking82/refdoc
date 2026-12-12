@@ -11,7 +11,6 @@ use anyhow::{bail, ensure, Result};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
-use std::fs;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -323,11 +322,8 @@ pub fn supplement(cfg: &Config, options: &Value, remote: Option<Remote>) -> Resu
     );
 
     let db = open_db(cfg)?;
-    let lock = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(cfg.cache.join("gate.lock"))?;
-    if fs4::FileExt::try_lock(&lock).is_err() {
+    let lock = crate::platform::lock_file(&cfg.cache.join("gate.lock"))?;
+    if !crate::platform::try_lock(&lock)? {
         return Ok(json!({"status": "busy", "retry": false}));
     }
     let row: Option<String> = db

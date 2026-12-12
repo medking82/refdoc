@@ -52,6 +52,25 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Open (creating) a lock file. Windows `LockFileEx` needs read/write access, not append-only.
+pub fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// `Ok(true)` when the exclusive lock was taken, `Ok(false)` when another holder has it.
+pub fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
+    match fs4::FileExt::try_lock(file) {
+        Ok(()) => Ok(true),
+        Err(fs4::TryLockError::WouldBlock) => Ok(false),
+        Err(fs4::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Read-only SQLite URI for a path: `\\?\` verbatim prefixes removed, separators normalized and
 /// URI-special characters percent-encoded, so Windows and unusual Unix paths both open.
 pub fn ro_uri(path: &Path) -> String {
