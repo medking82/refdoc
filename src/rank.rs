@@ -1,0 +1,489 @@
+//! Candidate retrieval (legacy exact search + sidecar OR search) and feature-based re-ranking.
+
+use crate::glossary::{expand_zh, synonyms};
+use crate::index::{index_path, ready};
+use crate::text::{camel_split, has_camel, is_stop, raw_tokens, stem, url_words, words};
+use crate::{excerpt, find_all, validate, Hit, Query, CATALOGS, IDENTS, NOTE, SQL_EXACT, SQL_TAIL};
+use anyhow::Result;
+use rusqlite::{params_from_iter, Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// One query word with the stems that count as a match (the word, its synonyms, glossary terms).
+const LEGACY_N: usize = 25;
+const PRELIM: usize = 100;
+const MAX_GROUPS: usize = 4;
+
+struct Group {
+    surface: Vec<String>,
+    stems: HashSet<String>,
+}
+
+struct Analysis {
+    groups: Vec<Group>,
+    /// Flags, dotted or snake_case identifiers: must appear verbatim in the answer.
+    hard: Vec<String>,
+    /// camelCase tokens and the stems of their parts; the whole word or every part must be present.
+    compounds: Vec<(String, Vec<String>)>,
+    /// Camel-case or hard identifiers, lowercase, for exact-title matching.
+    whole: Vec<String>,
+    tokens: Vec<String>,
+    query_words: Vec<String>,
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c)
+}
+
+fn analyze(phrase: &str) -> Analysis {
+    let hard = find_all(&IDENTS, phrase, 12);
+    let (expanded, _) = expand_zh(phrase);
+    let mut groups: Vec<Group> = Vec::new();
+    let mut whole = Vec::new();
+    let mut compounds = Vec::new();
+    let mut tokens = Vec::new();
+    let mut query_words = Vec::new();
+    for tok in raw_tokens(&expanded) {
+        if tok.chars().any(is_cjk) {
+            continue;
+        }
+        tokens.push(tok.clone());
+        if has_camel(&tok) {
+            whole.push(tok.to_lowercase());
+            compounds.push((
+                tok.to_lowercase(),
+                camel_split(&tok).iter().map(|w| stem(w)).collect(),
+            ));
+        }
+        for w in camel_split(&tok) {
+            if is_stop(&w) || (w.chars().count() < 2 && !w.chars().all(|c| c.is_ascii_digit())) {
+                continue;
+            }
+            if groups.iter().any(|g| g.surface.first() == Some(&w)) {
+                continue;
+            }
+            let mut surface = vec![w.clone()];
+            let mut stems: HashSet<String> = HashSet::from([stem(&w)]);
+            for s in synonyms(&w) {
+                surface.push(s.to_string());
+                stems.insert(stem(s));
+            }
+            query_words.push(w);
+            groups.push(Group { surface, stems });
+        }
+    }
+    for h in &hard {
+        whole.push(h.to_lowercase());
+    }
+    Analysis {
+        groups,
+        hard,
+        compounds,
+        whole,
+        tokens,
+        query_words,
+    }
+}
+
+struct Cand {
+    rowid: i64,
+    url: String,
+    digest: String,
+    checked: String,
+    changed: Value,
+    error: bool,
+    listed: bool,
+    pending: bool,
+    expired: bool,
+    title: String,
+    section: String,
+    line: Value,
+    body: String,
+    fts_rank: Option<usize>,
+    legacy_rank: Option<usize>,
+    score: f64,
+    cov_all: f64,
+}
+
+fn fetch(db: &Connection, rowid: i64, product: &str) -> Result<Option<Cand>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT p.url, i.digest, i.checked, i.changed, p.error, p.listed, p.digest!=i.digest, \
+         julianday('now')-julianday(i.checked)>2, parts.title, parts.section, parts.line, parts.body \
+         FROM parts JOIN pages p ON p.rowid=parts.page JOIN indexed i ON i.id=p.rowid \
+         WHERE parts.rowid=? AND p.site=?",
+    )?;
+    let mut rows = stmt.query((rowid, product))?;
+    let Some(r) = rows.next()? else {
+        return Ok(None);
+    };
+    let v = |i| crate::value(r, i);
+    Ok(Some(Cand {
+        rowid,
+        url: r.get(0)?,
+        digest: r.get(1)?,
+        checked: r.get(2)?,
+        changed: v(3)?,
+        error: r.get_ref(4)? != rusqlite::types::ValueRef::Null,
+        listed: r.get::<_, i64>(5)? != 0,
+        pending: r.get::<_, i64>(6)? != 0,
+        expired: r.get::<_, i64>(7)? != 0,
+        title: r.get(8)?,
+        section: r.get(9)?,
+        line: v(10)?,
+        body: r.get(11)?,
+        fts_rank: None,
+        legacy_rank: None,
+        score: 0.0,
+        cov_all: 0.0,
+    }))
+}
+
+fn legacy_rowids(db: &Connection, product: &str, phrase: &str) -> Result<Vec<i64>> {
+    let terms = find_all(&crate::TERMS, phrase, 12);
+    if terms.is_empty() {
+        return Ok(vec![]);
+    }
+    let expr = terms
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let identifiers = find_all(&IDENTS, phrase, 12);
+    let sql = format!(
+        "SELECT parts.rowid FROM parts JOIN pages p ON p.rowid=parts.page JOIN indexed i ON i.id=p.rowid \
+         WHERE parts MATCH ? AND p.site=?{}{}",
+        SQL_EXACT.repeat(identifiers.len()),
+        SQL_TAIL
+    );
+    let mut bind: Vec<&str> = vec![expr.as_str(), product];
+    bind.extend(identifiers.iter().map(String::as_str));
+    let t = phrase.trim();
+    bind.extend([t, t]);
+    let mut stmt = db.prepare(&sql)?;
+    let ids = stmt
+        .query_map(params_from_iter(bind), |r| r.get::<_, i64>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Largest document count of any indexed term sharing the word's first four letters (0 = unknown).
+/// Four, not more: Porter stems shorten words (`cached` is stored as `cach`).
+fn doc_freq(idx: &Connection, word: &str) -> i64 {
+    let p: String = word.to_lowercase().chars().take(4).collect();
+    let Some(last) = p.chars().last() else {
+        return 1;
+    };
+    let mut hi = p.clone();
+    hi.pop();
+    hi.push(char::from_u32(last as u32 + 1).unwrap_or(last));
+    idx.query_row(
+        "SELECT max(doc) FROM vocab WHERE term>=?1 AND term<?2",
+        (&p, &hi),
+        |r| r.get::<_, Option<i64>>(0),
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// OR-query over the rarest groups only: common words add cost, not selectivity.
+fn rare_fts(idx: &Connection, a: &Analysis) -> String {
+    let mut ranked: Vec<(i64, &Group)> = a
+        .groups
+        .iter()
+        .map(|g| (doc_freq(idx, &g.surface[0]), g))
+        .collect();
+    ranked.sort_by_key(|(df, _)| *df);
+    let mut fts: Vec<String> = Vec::new();
+    for (_, g) in ranked.into_iter().take(MAX_GROUPS) {
+        for s in &g.surface {
+            let q = format!("\"{}\"", s.replace('"', ""));
+            if !fts.contains(&q) {
+                fts.push(q);
+            }
+        }
+    }
+    for t in &a.tokens {
+        if has_camel(t) {
+            fts.push(format!("\"{}\"", t.to_lowercase()));
+        }
+    }
+    fts.join(" OR ")
+}
+
+struct Doc {
+    title: HashSet<String>,
+    path: HashSet<String>,
+    section: HashSet<String>,
+    body: HashSet<String>,
+    lead: HashSet<String>,
+    title_len: usize,
+    title_norm: String,
+}
+
+fn stems_of(ws: Vec<String>) -> HashSet<String> {
+    ws.iter().map(|w| stem(w)).collect()
+}
+
+fn doc_of(c: &Cand) -> Doc {
+    let tw = words(&c.title);
+    Doc {
+        title_len: tw.len().max(1),
+        title_norm: tw.join(" "),
+        title: stems_of(tw),
+        path: stems_of(url_words(&c.url)),
+        section: stems_of(words(&c.section)),
+        body: stems_of(words(&c.body)),
+        lead: if c.section.is_empty() {
+            stems_of(words(&c.body.chars().take(320).collect::<String>()))
+        } else {
+            HashSet::new()
+        },
+    }
+}
+
+fn score(a: &Analysis, c: &mut Cand, d: &Doc) {
+    let g = a.groups.len().max(1) as f64;
+    let hit = |set: &HashSet<String>, grp: &Group| grp.stems.iter().any(|s| set.contains(s));
+    let (mut t, mut p, mut s, mut all, mut b, mut ld) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for grp in &a.groups {
+        let (ht, hp, hs, hb) = (
+            hit(&d.title, grp),
+            hit(&d.path, grp),
+            hit(&d.section, grp),
+            hit(&d.body, grp),
+        );
+        t += ht as u8 as f64;
+        p += hp as u8 as f64;
+        s += hs as u8 as f64;
+        b += hb as u8 as f64;
+        ld += hit(&d.lead, grp) as u8 as f64;
+        all += (ht || hp || hs || hb) as u8 as f64;
+    }
+    let (cov_t, cov_p, cov_s, cov_all, cov_b) = (t / g, p / g, s / g, all / g, b / g);
+    let qnorm = a.query_words.join(" ");
+    let title_lower = c.title.trim().to_lowercase();
+    let exact = (d.title_norm == qnorm
+        || a.whole
+            .iter()
+            .any(|w| *w == title_lower || title_lower.ends_with(&format!(" {w}"))))
+        as u8 as f64;
+    let precision = if t > 0.0 { t / d.title_len as f64 } else { 0.0 };
+    let legacy = c.legacy_rank.map_or(0.0, |r| 2.0 / (1.0 + r as f64));
+    let fts = c.fts_rank.map_or(0.0, |r| 1.0 / (1.0 + r as f64 / 8.0));
+    let overview = (c.section.is_empty()) as u8 as f64 * 0.3;
+    let penalty = if !c.listed || c.error { 5.0 } else { 0.0 };
+    c.cov_all = cov_all;
+    c.score = 4.0 * cov_t
+        + 2.5 * cov_p
+        + 1.0 * cov_s
+        + 1.5 * cov_all
+        + 1.0 * cov_b
+        + 3.0 * exact
+        + 2.0 * (ld / g)
+        + 1.5 * precision * cov_t
+        + legacy
+        + fts
+        + overview
+        - penalty;
+}
+
+fn run_phrase(
+    q: &Query,
+    db: &Connection,
+    idx: &Connection,
+    phrase: &str,
+    via: &'static str,
+    report_failed: bool,
+) -> Result<Vec<Hit>> {
+    let a = analyze(phrase);
+    if a.groups.is_empty() && a.hard.is_empty() {
+        return Ok(vec![]);
+    }
+    // Unknown-word guard: a long word that appears nowhere in any indexed doc means the query asks
+    // for something the documentation does not contain.
+    for g in &a.groups {
+        let w = &g.surface[0];
+        if g.surface.len() == 1 && w.chars().count() >= 6 && doc_freq(idx, w) == 0 {
+            return Ok(vec![]);
+        }
+    }
+    let mut cands: HashMap<i64, Cand> = HashMap::new();
+    for (rank, id) in legacy_rowids(db, &q.product, phrase)?
+        .into_iter()
+        .take(LEGACY_N)
+        .enumerate()
+    {
+        if let Some(mut c) = fetch(db, id, &q.product)? {
+            c.legacy_rank = Some(rank);
+            cands.insert(id, c);
+        }
+    }
+    let fts = rare_fts(idx, &a);
+    if !fts.is_empty() {
+        let mut stmt = idx.prepare_cached(
+            "SELECT rowid FROM idx WHERE idx MATCH ?1 ORDER BY bm25(idx,8.0,5.0,3.0,1.0,0.0) LIMIT 120",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map(
+                [format!(
+                    "site : \"{}\" AND ({})",
+                    crate::index::site_token(&q.product),
+                    fts
+                )],
+                |r| r.get(0),
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        for (rank, id) in ids.into_iter().enumerate() {
+            match cands.get_mut(&id) {
+                Some(c) => c.fts_rank = Some(rank),
+                None => {
+                    if let Some(mut c) = fetch(db, id, &q.product)? {
+                        c.fts_rank = Some(rank);
+                        cands.insert(id, c);
+                    }
+                }
+            }
+        }
+    }
+    // Stage 1 ranks on cheap signals (title, path, section, retrieval ranks); only the best
+    // PRELIM candidates pay for body tokenization in stage 2.
+    let mut pre: Vec<Cand> = cands.into_values().collect();
+    for c in pre.iter_mut() {
+        let rough = c.legacy_rank.map_or(0.0, |r| 2.0 / (1.0 + r as f64))
+            + c.fts_rank.map_or(0.0, |r| 1.0 / (1.0 + r as f64 / 8.0));
+        let tw: HashSet<String> = stems_of(words(&c.title));
+        let pw: HashSet<String> = stems_of(url_words(&c.url));
+        let m = a
+            .groups
+            .iter()
+            .filter(|g| g.stems.iter().any(|s| tw.contains(s) || pw.contains(s)))
+            .count() as f64;
+        c.score = rough + 3.0 * m / a.groups.len().max(1) as f64;
+    }
+    pre.sort_by(|x, y| {
+        y.score
+            .partial_cmp(&x.score)
+            .unwrap()
+            .then(x.rowid.cmp(&y.rowid))
+    });
+    pre.truncate(PRELIM);
+    let mut list: Vec<(Cand, Doc)> = pre
+        .into_iter()
+        .map(|c| {
+            let d = doc_of(&c);
+            (c, d)
+        })
+        .collect();
+    for (c, d) in list.iter_mut() {
+        score(&a, c, d);
+    }
+    list.sort_by(|x, y| {
+        y.0.score
+            .partial_cmp(&x.0.score)
+            .unwrap()
+            .then(x.0.rowid.cmp(&y.0.rowid))
+    });
+    let verbatim = |c: &Cand, d: &Doc| {
+        let hay = format!("{}\n{}\n{}\n{}", c.url, c.title, c.section, c.body).to_lowercase();
+        a.hard.iter().all(|h| hay.contains(&h.to_lowercase()))
+            && a.compounds.iter().all(|(whole, parts)| {
+                hay.contains(whole.as_str())
+                    || parts.iter().all(|p| {
+                        d.title.contains(p)
+                            || d.path.contains(p)
+                            || d.section.contains(p)
+                            || d.body.contains(p)
+                    })
+            })
+    };
+    let needed = if a.groups.len() >= 2 { 0.6 } else { 1.0 };
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    for (c, d) in list {
+        if c.cov_all + 1e-9 < needed || !verbatim(&c, &d) || !seen.insert(c.url.clone()) {
+            continue;
+        }
+        let stale = c.error || !c.listed || c.expired || c.pending || report_failed;
+        hits.push(Hit {
+            snippet: excerpt(&c.body, &a.hard, &a.tokens),
+            url: c.url,
+            title: c.title,
+            section: c.section,
+            line: c.line,
+            sha256: c.digest,
+            checked: c.checked,
+            changed: c.changed,
+            via,
+            listed: c.listed,
+            stale,
+        });
+        if hits.len() == q.limit as usize {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+/// Ranked search; `Ok(None)` when the sidecar index is missing or stale.
+pub fn search_ranked(q: &Query, path: &Path) -> Result<Option<Value>> {
+    validate(q)?;
+    if !path.exists() || !ready(path) {
+        return Ok(None);
+    }
+    let open = |p: &Path| {
+        Connection::open_with_flags(
+            format!("file:{}?mode=ro", p.display()),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    };
+    let db = open(path)?;
+    let idx = open(&index_path(path))?;
+    db.execute_batch("BEGIN")?;
+    let report: Option<String> = db
+        .query_row("SELECT report FROM sites WHERE site=?", [&q.product], |r| {
+            r.get(0)
+        })
+        .ok();
+    let Some(report) = report else {
+        return Ok(Some(json!({"status": "not_indexed", "hits": []})));
+    };
+    let report: Value = serde_json::from_str(&report)?;
+    let catalog = CATALOGS
+        .iter()
+        .find(|(p, _)| *p == q.product)
+        .map(|(_, c)| *c)
+        .unwrap();
+    let failed =
+        report["errors"].get(catalog).is_some() || report["interrupted"].as_bool().unwrap_or(false);
+    // A question without any Latin-script word can only match through the built-in glossary;
+    // the caller's hints are a better translation, so they go first in that case.
+    let latin = q.query.chars().any(|c| c.is_ascii_alphanumeric());
+    let hints = q.hints.iter().map(|h| ("hint", h.as_str()));
+    let query = std::iter::once(("query", q.query.as_str()));
+    let phrases: Vec<(&'static str, &str)> = if latin || q.hints.is_empty() {
+        query.chain(hints).collect()
+    } else {
+        hints.chain(query).collect()
+    };
+    let mut hits = Vec::new();
+    for (via, phrase) in phrases {
+        hits = run_phrase(q, &db, &idx, phrase, via, failed)?;
+        if !hits.is_empty() {
+            break;
+        }
+    }
+    Ok(Some(json!({
+        "product": q.product,
+        "status": if hits.is_empty() { "insufficient_evidence" } else { "matched" },
+        "hits": hits,
+        "catalog": catalog,
+        "last_run": report["finished"],
+        "sync_errors": report["errors"].as_object().map_or(0, |e| e.len()),
+        "engine": "ranked",
+        "note": NOTE,
+    })))
+}

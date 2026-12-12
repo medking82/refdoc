@@ -1,0 +1,194 @@
+use refdoc::{search, Query};
+use rusqlite::Connection;
+use std::path::PathBuf;
+
+fn fixture(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("refdoc-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("official.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE pages(url TEXT PRIMARY KEY,site,etag,modified,digest,body,checked,changed,error,listed,previous);
+         CREATE TABLE sites(site TEXT PRIMARY KEY,checked,catalog,prior,report);
+         CREATE TABLE indexed(id INTEGER PRIMARY KEY,digest,checked,changed);
+         CREATE VIRTUAL TABLE parts USING fts5(title,section,body,page UNINDEXED,line UNINDEXED);
+         CREATE TABLE blocks(page INTEGER,part INTEGER PRIMARY KEY);",
+    )
+    .unwrap();
+    let now = "2999-01-01T00:00:00+00:00";
+    let report = r#"{"errors":{},"finished":"2999-01-01T00:00:00+00:00"}"#;
+    db.execute(
+        "INSERT INTO sites VALUES('nextjs',?,?,NULL,?)",
+        (now, "https://nextjs.org/docs/llms-full.txt", report),
+    )
+    .unwrap();
+    let pages = [
+        (
+            "https://nextjs.org/docs/revalidatePath",
+            "revalidatePath",
+            "Purge cached data on demand for a path. Use revalidatePath('/blog') after a mutation.",
+            1,
+        ),
+        (
+            "https://nextjs.org/docs/caching",
+            "Caching",
+            "Caching overview mentions revalidatePath and other APIs for cached data.",
+            1,
+        ),
+        (
+            "https://nextjs.org/docs/old",
+            "Old page",
+            "Retired page about revalidatePath.",
+            0,
+        ),
+    ];
+    for (i, (url, title, body, listed)) in pages.iter().enumerate() {
+        let id = i as i64 + 1;
+        db.execute("INSERT INTO pages(rowid,url,site,digest,body,checked,changed,listed) VALUES(?,?,?,?,?,?,?,?)",
+            (id, url, "nextjs", format!("d{id}"), body, now, now, listed)).unwrap();
+        db.execute(
+            "INSERT INTO indexed VALUES(?,?,?,?)",
+            (id, format!("d{id}"), now, now),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO parts VALUES(?,?,?,?,?)",
+            (title, "", body, id, 1),
+        )
+        .unwrap();
+        let part = db.last_insert_rowid();
+        db.execute("INSERT INTO blocks VALUES(?,?)", (id, part))
+            .unwrap();
+    }
+    path
+}
+
+fn q(query: &str, hints: &[&str]) -> Query {
+    Query {
+        product: "nextjs".into(),
+        query: query.into(),
+        hints: hints.iter().map(|s| s.to_string()).collect(),
+        limit: 5,
+        max_tokens: None,
+    }
+}
+
+#[test]
+fn missing_database_is_not_indexed() {
+    let out = search(&q("x", &[]), &PathBuf::from("/nonexistent/official.sqlite")).unwrap();
+    assert_eq!(out["status"], "not_indexed");
+}
+
+#[test]
+fn exact_title_ranks_first_and_unlisted_is_last_and_stale() {
+    let out = search(&q("revalidatePath", &[]), &fixture("rank")).unwrap();
+    let hits = out["hits"].as_array().unwrap();
+    assert_eq!(out["status"], "matched");
+    assert_eq!(hits[0]["title"], "revalidatePath");
+    assert_eq!(hits.last().unwrap()["title"], "Old page");
+    assert_eq!(hits.last().unwrap()["stale"], true);
+    assert_eq!(hits[0]["stale"], false);
+    assert_eq!(hits[0]["via"], "query");
+}
+
+#[test]
+fn hint_is_used_only_when_query_misses() {
+    let out = search(&q("如何让缓存失效", &["revalidatePath"]), &fixture("hint")).unwrap();
+    assert_eq!(out["status"], "matched");
+    assert_eq!(out["hits"][0]["via"], "hint");
+    let miss = search(&q("如何让缓存失效", &[]), &fixture("nohint")).unwrap();
+    assert_eq!(miss["status"], "insufficient_evidence");
+}
+
+#[test]
+fn rejects_bad_arguments() {
+    let db = fixture("args");
+    let mut bad = q("x", &[]);
+    bad.product = "unknown".into();
+    assert!(search(&bad, &db).is_err());
+    bad = q("x", &[]);
+    bad.limit = 11;
+    assert!(search(&bad, &db).is_err());
+    assert!(search(&q("", &[]), &db).is_err());
+    assert!(search(&q("x", &["1", "2", "3", "4", "5", "6", "7"]), &db).is_err());
+}
+
+#[test]
+fn identifier_must_appear_verbatim() {
+    let out = search(&q("revalidatePath('/blog')", &[]), &fixture("ident")).unwrap();
+    let hits = out["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["title"], "revalidatePath");
+}
+
+mod ranked {
+    use super::*;
+    use refdoc::index;
+
+    fn indexed(name: &str) -> PathBuf {
+        let path = fixture(name);
+        index::build(&path).unwrap();
+        assert!(index::ready_uncached(&path));
+        path
+    }
+
+    #[test]
+    fn natural_language_finds_camel_case_title_by_its_parts() {
+        let out = search(&q("purge cached data for a path", &[]), &indexed("r1")).unwrap();
+        assert_eq!(out["engine"], "ranked", "{out}");
+        assert_eq!(out["hits"][0]["title"], "revalidatePath");
+    }
+
+    #[test]
+    fn unknown_or_invented_identifier_is_not_matched() {
+        let db = indexed("r2");
+        for query in [
+            "revalidateEverythingNow",
+            "zorbulate paths",
+            "revalidatePath.nonexistentMethod",
+        ] {
+            let out = search(&q(query, &[]), &db).unwrap();
+            assert_eq!(out["status"], "insufficient_evidence", "{query}");
+        }
+    }
+
+    #[test]
+    fn chinese_terms_map_to_english_and_budget_trims_snippets() {
+        let db = indexed("r3");
+        let mut query = q("缓存 路径", &[]);
+        query.max_tokens = Some(100);
+        let out = search(&query, &db).unwrap();
+        assert_eq!(out["status"], "matched");
+        for h in out["hits"].as_array().unwrap() {
+            assert!(h["snippet"].as_str().unwrap().chars().count() <= 170);
+        }
+    }
+
+    #[test]
+    fn caller_hints_beat_the_glossary_for_chinese_only_questions() {
+        // "接口" maps to generic words in the glossary; the caller's hint is the precise term.
+        let path = fixture("r5");
+        let db = Connection::open(&path).unwrap();
+        let now = "2999-01-01T00:00:00+00:00";
+        db.execute("INSERT INTO pages(rowid,url,site,digest,body,checked,changed,listed) VALUES(9,'https://nextjs.org/docs/api','nextjs','d9','API interface overview for every interface.',?,?,1)", (now, now)).unwrap();
+        db.execute("INSERT INTO indexed VALUES(9,'d9',?,?)", (now, now))
+            .unwrap();
+        db.execute("INSERT INTO parts VALUES('API interface','', 'API interface overview for every interface.',9,1)", []).unwrap();
+        db.execute("INSERT INTO blocks VALUES(9, last_insert_rowid())", [])
+            .unwrap();
+        drop(db);
+        index::build(&path).unwrap();
+        let out = search(&q("如何核对这个接口", &["revalidatePath"]), &path).unwrap();
+        assert_eq!(out["hits"][0]["via"], "hint", "{out}");
+        assert_eq!(out["hits"][0]["title"], "revalidatePath");
+    }
+
+    #[test]
+    fn stale_index_falls_back_to_exact_search() {
+        let db = fixture("r4"); // no sidecar built
+        let out = search(&q("revalidatePath", &[]), &db).unwrap();
+        assert!(out.get("engine").is_none());
+        assert_eq!(out["hits"][0]["title"], "revalidatePath");
+    }
+}

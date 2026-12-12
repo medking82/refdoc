@@ -1,0 +1,161 @@
+{"product": "nextjs", "kind": "nl_en", "query": "invalidate cache for a path on demand", "expect": ["functions/revalidatePath"], "must": "revalidatePath"}
+{"product": "nextjs", "kind": "nl_en", "query": "invalidate cached data by tag", "expect": ["functions/revalidateTag"], "must": "revalidateTag"}
+{"product": "nextjs", "kind": "nl_en", "query": "redirect the user to another route from a server component", "expect": ["functions/redirect"], "must": "redirect"}
+{"product": "nextjs", "kind": "nl_en", "query": "read request cookies in a server component", "expect": ["functions/cookies"], "must": "cookies"}
+{"product": "nextjs", "kind": "concept", "query": "dynamic route segments and params", "expect": ["file-conventions/dynamic-routes"], "must": "[slug]"}
+{"product": "nextjs", "kind": "nl_en", "query": "configure remote image patterns", "expect": ["next-config-js/images", "components/image"], "must": "remotePatterns"}
+{"product": "nextjs", "kind": "cli", "query": "next build --debug", "expect": ["api-reference/cli/next"], "must": "next build"}
+{"product": "nextjs", "kind": "nl_en", "query": "generate static params for dynamic routes at build time", "expect": ["functions/generate-static-params"], "must": "generateStaticParams"}
+{"product": "nextjs", "kind": "symbol", "query": "use client directive", "expect": ["directives/use-client"], "must": "use client"}
+{"product": "nextjs", "kind": "nl_en", "query": "show a 404 not found page from a component", "expect": ["functions/not-found"], "must": "notFound"}
+{"product": "nextjs", "kind": "zh", "query": "如何设置重定向 redirects", "expect": ["next-config-js/redirects"], "must": "redirects"}
+{"product": "nextjs", "kind": "zh", "query": "服务端读取环境变量", "expect": ["environment-variables"], "must": "NEXT_PUBLIC"}
+{"product": "redis", "kind": "nl_en", "query": "set a key only if it does not exist with an expiration", "expect": ["/commands/set/"], "must": "NX"}
+{"product": "redis", "kind": "nl_en", "query": "add a member to a sorted set with score", "expect": ["/commands/zadd/"], "must": "ZADD"}
+{"product": "redis", "kind": "nl_en", "query": "read new messages from a stream as a consumer group member", "expect": ["/commands/xreadgroup/"], "must": "XREADGROUP"}
+{"product": "redis", "kind": "nl_en", "query": "atomically increment an integer counter", "expect": ["/commands/incr/", "/commands/incrby/"], "must": "INCR"}
+{"product": "redis", "kind": "nl_en", "query": "how long until a key expires", "expect": ["/commands/ttl/", "/commands/pttl/"], "must": "TTL"}
+{"product": "redis", "kind": "nl_en", "query": "publish a message to a channel", "expect": ["/commands/publish/"], "must": "PUBLISH"}
+{"product": "redis", "kind": "nl_en", "query": "number of items in a list", "expect": ["/commands/llen/"], "must": "LLEN"}
+{"product": "redis", "kind": "nl_en", "query": "incrementally iterate keys in the keyspace", "expect": ["/commands/scan/"], "must": "SCAN"}
+{"product": "redis", "kind": "zh", "query": "获取哈希里所有字段和值 HGETALL", "expect": ["/commands/hgetall/"], "must": "HGETALL"}
+{"product": "redis", "kind": "zh", "query": "设置键的过期时间 EXPIRE", "expect": ["/commands/expire/"], "must": "EXPIRE"}
+{"product": "redis", "kind": "cli", "query": "SET key value NX EX 10", "expect": ["/commands/set/"], "must": "NX"}
+{"product": "redis", "kind": "concept", "query": "redis streams consumer groups tutorial", "expect": ["data-types/streams"], "must": "consumer group"}
+{"product": "shopify", "kind": "nl_en", "query": "create a product with the admin graphql api", "expect": ["mutations/productCreate"], "must": "productCreate"}
+{"product": "shopify", "kind": "nl_en", "query": "format a number as money in liquid", "expect": ["liquid/filters/money"], "must": "money"}
+{"product": "shopify", "kind": "nl_en", "query": "create a webhook subscription", "expect": ["mutations/webhookSubscriptionCreate"], "must": "webhookSubscriptionCreate"}
+{"product": "shopify", "kind": "nl_en", "query": "adjust inventory quantities", "expect": ["mutations/inventoryAdjustQuantities"], "must": "inventoryAdjustQuantities"}
+{"product": "shopify", "kind": "nl_en", "query": "liquid cart object properties", "expect": ["liquid/objects/cart"], "must": "cart"}
+{"product": "shopify", "kind": "concept", "query": "render snippets in a theme", "expect": ["architecture/snippets"], "must": "snippets"}
+{"product": "shopify", "kind": "nl_en", "query": "create a metafield definition", "expect": ["mutations/metafieldDefinitionCreate"], "must": "metafieldDefinitionCreate"}
+{"product": "shopify", "kind": "nl_en", "query": "customer object fields in admin api", "expect": ["objects/Customer"], "must": "Customer"}
+{"product": "shopify", "kind": "nl_en", "query": "create an automatic free shipping discount", "expect": ["discountAutomaticFreeShippingCreate"], "must": "FreeShipping"}
+{"product": "shopify", "kind": "zh", "query": "创建商品 productCreate", "expect": ["mutations/productCreate"], "must": "productCreate"}
+{"product": "aistor", "kind": "cli", "query": "mc mb create bucket", "expect": ["cli/mc-mb"], "must": "mc mb"}
+{"product": "aistor", "kind": "nl_en", "query": "configure ldap identity provider", "expect": ["settings/iam/ldap"], "must": "ldap"}
+{"product": "aistor", "kind": "nl_en", "query": "install on kubernetes", "expect": ["installation/kubernetes/install"], "must": "kubernetes"}
+{"product": "aistor", "kind": "cli", "query": "mc batch start", "expect": ["mc-batch-start"], "must": "batch"}
+{"product": "aistor", "kind": "cli", "query": "mc table share remove", "expect": ["mc-table-share-remove"], "must": "share"}
+{"product": "aistor", "kind": "concept", "query": "erasure coding parity", "expect": ["erasure"], "must": "erasure"}
+{"product": "directus", "kind": "nl_en", "query": "read items with the sdk", "expect": ["guides/connect/sdk"], "must": "readItems"}
+{"product": "directus", "kind": "nl_en", "query": "configure okta single sign on", "expect": ["configure-okta"], "must": "Okta"}
+{"product": "directus", "kind": "nl_en", "query": "build a realtime chat app", "expect": ["build-a-realtime-chat-app"], "must": "realtime"}
+{"product": "directus", "kind": "nl_en", "query": "publish an extension to the marketplace", "expect": ["extensions/marketplace/publishing"], "must": "marketplace"}
+{"product": "directus", "kind": "nl_en", "query": "proxy an external api in a custom endpoint", "expect": ["proxy-an-external-api"], "must": "proxy"}
+{"product": "python", "kind": "nl_en", "query": "get the installed version of a package metadata", "expect": ["library/importlib.metadata"], "must": "version"}
+{"product": "python", "kind": "nl_en", "query": "run coroutines concurrently with a task group", "expect": ["library/asyncio-task"], "must": "TaskGroup"}
+{"product": "python", "kind": "nl_en", "query": "time small code snippets", "expect": ["library/timeit"], "must": "timeit"}
+{"product": "python", "kind": "cli", "query": "python -m command line options -X", "expect": ["using/cmdline"], "must": "-X"}
+{"product": "python", "kind": "nl_en", "query": "parse command line arguments", "expect": ["library/argparse"], "must": "ArgumentParser"}
+{"product": "python", "kind": "nl_en", "query": "dataclass field default factory", "expect": ["library/dataclasses"], "must": "default_factory"}
+{"product": "python", "kind": "nl_en", "query": "serialize an object to json with indent", "expect": ["library/json"], "must": "indent"}
+{"product": "python", "kind": "nl_en", "query": "regular expression substitution", "expect": ["library/re"], "must": "re.sub"}
+{"product": "python", "kind": "nl_en", "query": "build a multipart mime email message", "expect": ["library/email.mime"], "must": "MIMEMultipart"}
+{"product": "python", "kind": "zh", "query": "异步任务组 asyncio TaskGroup", "expect": ["library/asyncio-task"], "must": "TaskGroup"}
+{"product": "rust", "kind": "nl_en", "query": "iterator trait map and filter adaptors", "expect": ["iter/trait.Iterator"], "must": "Iterator"}
+{"product": "rust", "kind": "symbol", "query": "f64 primitive", "expect": ["primitive.f64"], "must": "f64"}
+{"product": "rust", "kind": "concept", "query": "ownership and borrowing rules", "expect": ["/book/"], "must": "ownership"}
+{"product": "rust", "kind": "concept", "query": "edition guide migration", "expect": ["edition-guide"], "must": "edition"}
+{"product": "rust", "kind": "concept", "query": "cargo build profiles", "expect": ["/cargo/"], "must": "profile"}
+{"product": "rust", "kind": "zh", "query": "所有权和借用", "expect": ["/book/"], "must": "ownership"}
+{"product": "typescript", "kind": "nl_en", "query": "keyof type operator", "expect": ["2/keyof-types"], "must": "keyof"}
+{"product": "typescript", "kind": "nl_en", "query": "narrowing with type guards", "expect": ["2/narrowing"], "must": "narrowing"}
+{"product": "typescript", "kind": "nl_en", "query": "generic constraints", "expect": ["2/generics"], "must": "extends"}
+{"product": "typescript", "kind": "nl_en", "query": "typescript 4.2 release notes", "expect": ["release-notes/typescript-4-2"], "must": "4.2"}
+{"product": "typescript", "kind": "concept", "query": "declaration files by example", "expect": ["declaration-files/by-example"], "must": "declaration"}
+{"product": "typescript", "kind": "zh", "query": "泛型约束", "expect": ["2/generics"], "must": "extends"}
+{"product": "claude", "kind": "nl_en", "query": "permission rules allow and deny tools", "expect": ["/permissions"], "must": "deny"}
+{"product": "claude", "kind": "nl_en", "query": "scheduled routines", "expect": ["/routines"], "must": "routine"}
+{"product": "claude", "kind": "nl_en", "query": "configure hooks that run on tool use", "expect": ["/hooks"], "must": "hook"}
+{"product": "claude", "kind": "nl_en", "query": "add an mcp server", "expect": ["/mcp"], "must": "mcp"}
+{"product": "claude", "kind": "nl_en", "query": "jetbrains ide plugin", "expect": ["/jetbrains"], "must": "JetBrains"}
+{"product": "claude", "kind": "nl_en", "query": "project memory CLAUDE.md files", "expect": ["/memory"], "must": "CLAUDE.md"}
+{"product": "claude", "kind": "zh", "query": "权限设置 允许 拒绝", "expect": ["/permissions"], "must": "deny"}
+{"product": "claude-api", "kind": "nl_en", "query": "upload files to the files api", "expect": ["build-with-claude/files"], "must": "Files API"}
+{"product": "claude-api", "kind": "nl_en", "query": "prompt caching cache_control", "expect": ["prompt-caching"], "must": "cache_control"}
+{"product": "claude-api", "kind": "nl_en", "query": "define tools for tool use", "expect": ["tool-use"], "must": "tool"}
+{"product": "claude-api", "kind": "nl_en", "query": "migration guide for fable 5.2", "expect": ["fable-5-2/migration-guide"], "must": "migrat"}
+{"product": "claude-api", "kind": "nl_en", "query": "use claude in microsoft foundry", "expect": ["claude-in-microsoft-foundry"], "must": "Foundry"}
+{"product": "claude-api", "kind": "nl_en", "query": "stream messages with server sent events", "expect": ["streaming"], "must": "stream"}
+{"product": "claude-api", "kind": "nl_en", "query": "batch processing requests", "expect": ["batch"], "must": "batch"}
+{"product": "codex", "kind": "nl_en", "query": "git worktrees for parallel tasks", "expect": ["environments/git-worktrees"], "must": "worktree"}
+{"product": "codex", "kind": "nl_en", "query": "pricing and plans", "expect": ["/pricing"], "must": "price"}
+{"product": "codex", "kind": "nl_en", "query": "plugin security hardening", "expect": ["security/plugin/security-hardening"], "must": "plugin"}
+{"product": "codex", "kind": "nl_en", "query": "slash commands in the developer cli", "expect": ["developer-commands"], "must": "command"}
+{"product": "codex", "kind": "nl_en", "query": "AGENTS.md instructions file", "expect": ["agents"], "must": "AGENTS.md"}
+{"product": "antigravity", "kind": "nl_en", "query": "sdk personas", "expect": ["sdk/personas"], "must": "persona"}
+{"product": "antigravity", "kind": "nl_en", "query": "at mentions of files", "expect": ["at-mentions"], "must": "@"}
+{"product": "antigravity", "kind": "nl_en", "query": "cli context command", "expect": ["cli/commands/context"], "must": "context"}
+{"product": "antigravity", "kind": "nl_en", "query": "eclipse extension", "expect": ["ide/extensions/eclipse"], "must": "Eclipse"}
+{"product": "antigravity", "kind": "nl_en", "query": "sdk overview", "expect": ["sdk/overview"], "must": "SDK"}
+{"product": "deepseek", "kind": "nl_en", "query": "speech recognition asr api", "expect": ["api/asr"], "must": "asr"}
+{"product": "deepseek", "kind": "nl_en", "query": "create a chat message", "expect": ["api/create-message"], "must": "message"}
+{"product": "deepseek", "kind": "nl_en", "query": "generate a conversation title", "expect": ["guides/conversation_title"], "must": "title"}
+{"product": "deepseek", "kind": "nl_en", "query": "json output mode", "expect": ["guides/json_mode"], "must": "json"}
+{"product": "deepseek", "kind": "nl_en", "query": "context caching", "expect": ["guides/kv_cache"], "must": "cache"}
+{"product": "deepseek", "kind": "nl_en", "query": "function calling tool calls", "expect": ["guides/function_calling", "guides/tool_calls"], "must": "function"}
+{"product": "jev", "kind": "symbol", "query": "NoulQuestion", "expect": ["interfaces/NoulQuestion"], "must": "NoulQuestion"}
+{"product": "jev", "kind": "nl_en", "query": "run parallel questions cookbook", "expect": ["cookbooks/parallel_questions"], "must": "parallel"}
+{"product": "jev", "kind": "nl_en", "query": "python sdk response types", "expect": ["sdk/python/api/types/responses"], "must": "response"}
+{"product": "jev", "kind": "symbol", "query": "BoxCoordinates", "expect": ["interfaces/BoxCoordinates"], "must": "BoxCoordinates"}
+{"product": "jev", "kind": "symbol", "query": "WithResponse", "expect": ["interfaces/WithResponse"], "must": "WithResponse"}
+{"product": "nextjs", "kind": "symbol", "query": "refresh", "expect": ["https://nextjs.org/docs/app/api-reference/functions/refresh"], "must": "refresh"}
+{"product": "nextjs", "kind": "symbol", "query": "unauthorized", "expect": ["https://nextjs.org/docs/app/api-reference/functions/unauthorized"], "must": "unauthorized"}
+{"product": "nextjs", "kind": "symbol", "query": "userAgent", "expect": ["https://nextjs.org/docs/pages/api-reference/functions/userAgent"], "must": "userAgent"}
+{"product": "nextjs", "kind": "symbol", "query": "userAgent", "expect": ["https://nextjs.org/docs/app/api-reference/functions/userAgent"], "must": "userAgent"}
+{"product": "nextjs", "kind": "symbol", "query": "revalidateTag", "expect": ["https://nextjs.org/docs/app/api-reference/functions/revalidateTag"], "must": "revalidateTag"}
+{"product": "nextjs", "kind": "symbol", "query": "fetch", "expect": ["https://nextjs.org/docs/app/api-reference/functions/fetch"], "must": "fetch"}
+{"product": "nextjs", "kind": "symbol", "query": "cookies", "expect": ["https://nextjs.org/docs/app/api-reference/functions/cookies"], "must": "cookies"}
+{"product": "nextjs", "kind": "symbol", "query": "prefetch", "expect": ["https://nextjs.org/docs/app/api-reference/functions/prefetch"], "must": "prefetch"}
+{"product": "redis", "kind": "symbol", "query": "XDELEX", "expect": ["https://redis.io/docs/latest/commands/xdelex/index.html.md"], "must": "XDELEX"}
+{"product": "redis", "kind": "symbol", "query": "VGETATTR", "expect": ["https://redis.io/docs/latest/commands/vgetattr/index.html.md"], "must": "VGETATTR"}
+{"product": "redis", "kind": "symbol", "query": "HINCRBY", "expect": ["https://redis.io/docs/latest/commands/hincrby/index.html.md"], "must": "HINCRBY"}
+{"product": "redis", "kind": "symbol", "query": "DBSIZE", "expect": ["https://redis.io/docs/latest/commands/dbsize/index.html.md"], "must": "DBSIZE"}
+{"product": "redis", "kind": "symbol", "query": "SUNIONSTORE", "expect": ["https://redis.io/docs/latest/commands/sunionstore/index.html.md"], "must": "SUNIONSTORE"}
+{"product": "redis", "kind": "symbol", "query": "PFCOUNT", "expect": ["https://redis.io/docs/latest/commands/pfcount/index.html.md"], "must": "PFCOUNT"}
+{"product": "redis", "kind": "symbol", "query": "GEOHASH", "expect": ["https://redis.io/docs/latest/commands/geohash/index.html.md"], "must": "GEOHASH"}
+{"product": "redis", "kind": "symbol", "query": "CONFIG", "expect": ["https://redis.io/docs/latest/commands/config/index.html.md"], "must": "CONFIG"}
+{"product": "shopify", "kind": "symbol", "query": "productUnpublish", "expect": ["https://shopify.dev/docs/api/admin-graphql/latest/mutations/productUnpublish.md"], "must": "productUnpublish"}
+{"product": "shopify", "kind": "symbol", "query": "collectionDelete", "expect": ["https://shopify.dev/docs/api/admin-graphql/latest/mutations/collectionDelete.md"], "must": "collectionDelete"}
+{"product": "shopify", "kind": "symbol", "query": "shopPolicyUpdate", "expect": ["https://shopify.dev/docs/api/admin-graphql/latest/mutations/shopPolicyUpdate.md"], "must": "shopPolicyUpdate"}
+{"product": "shopify", "kind": "symbol", "query": "orderEditAddLineItemDiscount", "expect": ["https://shopify.dev/docs/api/admin-graphql/latest/mutations/orderEditAddLineItemDiscount.md"], "must": "orderEditAddLineItemDiscount"}
+{"product": "shopify", "kind": "symbol", "query": "orderRiskAssessmentCreate", "expect": ["https://shopify.dev/docs/api/admin-graphql/latest/mutations/orderRiskAssessmentCreate.md"], "must": "orderRiskAssessmentCreate"}
+{"product": "shopify", "kind": "symbol", "query": "webhookSubscriptionUpdate", "expect": ["https://shopify.dev/docs/api/admin-graphql/latest/mutations/webhookSubscriptionUpdate.md"], "must": "webhookSubscriptionUpdate"}
+{"product": "shopify", "kind": "symbol", "query": "escape", "expect": ["https://shopify.dev/docs/api/liquid/filters/escape.md"], "must": "escape"}
+{"product": "shopify", "kind": "symbol", "query": "article_img_url", "expect": ["https://shopify.dev/docs/api/liquid/filters/article_img_url.md"], "must": "article_img_url"}
+{"product": "shopify", "kind": "symbol", "query": "url_encode", "expect": ["https://shopify.dev/docs/api/liquid/filters/url_encode.md"], "must": "url_encode"}
+{"product": "shopify", "kind": "symbol", "query": "color_darken", "expect": ["https://shopify.dev/docs/api/liquid/filters/color_darken.md"], "must": "color_darken"}
+{"product": "shopify", "kind": "symbol", "query": "color_contrast", "expect": ["https://shopify.dev/docs/api/liquid/filters/color_contrast.md"], "must": "color_contrast"}
+{"product": "python", "kind": "symbol", "query": "binary", "expect": ["https://docs.python.org/3.15/library/binary.html"], "must": "binary"}
+{"product": "python", "kind": "symbol", "query": "ftplib", "expect": ["https://docs.python.org/3.15/library/ftplib.html"], "must": "ftplib"}
+{"product": "python", "kind": "symbol", "query": "importlib", "expect": ["https://docs.python.org/3.15/library/importlib.html"], "must": "importlib"}
+{"product": "python", "kind": "symbol", "query": "audioop", "expect": ["https://docs.python.org/3.15/library/audioop.html"], "must": "audioop"}
+{"product": "python", "kind": "symbol", "query": "tarfile", "expect": ["https://docs.python.org/3.15/library/tarfile.html"], "must": "tarfile"}
+{"product": "python", "kind": "symbol", "query": "os", "expect": ["https://docs.python.org/3.15/library/os.html"], "must": "os"}
+{"product": "python", "kind": "symbol", "query": "stringprep", "expect": ["https://docs.python.org/3.15/library/stringprep.html"], "must": "stringprep"}
+{"product": "python", "kind": "symbol", "query": "zoneinfo", "expect": ["https://docs.python.org/3.15/library/zoneinfo.html"], "must": "zoneinfo"}
+{"product": "aistor", "kind": "symbol", "query": "mc version", "expect": ["https://docs.min.io/aistor/reference/cli/mc-version/"], "must": "mc version"}
+{"product": "aistor", "kind": "symbol", "query": "mc head", "expect": ["https://docs.min.io/aistor/reference/cli/mc-head/"], "must": "mc head"}
+{"product": "aistor", "kind": "symbol", "query": "mc pipe", "expect": ["https://docs.min.io/aistor/reference/cli/mc-pipe/"], "must": "mc pipe"}
+{"product": "aistor", "kind": "symbol", "query": "mc idp ldap policy", "expect": ["https://docs.min.io/aistor/reference/cli/mc-idp-ldap-policy/"], "must": "mc idp ldap policy"}
+{"product": "aistor", "kind": "symbol", "query": "mc replicate", "expect": ["https://docs.min.io/aistor/reference/cli/mc-replicate/"], "must": "mc replicate"}
+{"product": "rust", "kind": "symbol", "query": "intrinsics", "expect": ["https://doc.rust-lang.org/std/intrinsics/index.html"], "must": "intrinsics"}
+{"product": "rust", "kind": "symbol", "query": "str", "expect": ["https://doc.rust-lang.org/std/str/index.html"], "must": "str"}
+{"product": "rust", "kind": "symbol", "query": "alloc", "expect": ["https://doc.rust-lang.org/std/alloc/index.html"], "must": "alloc"}
+{"product": "rust", "kind": "symbol", "query": "bstr", "expect": ["https://doc.rust-lang.org/std/bstr/index.html"], "must": "bstr"}
+{"product": "nextjs", "kind": "negative", "query": "revalidateEverythingNow", "expect": [], "must": ""}
+{"product": "redis", "kind": "negative", "query": "ZFROBNICATE", "expect": [], "must": ""}
+{"product": "shopify", "kind": "negative", "query": "productTeleport", "expect": [], "must": ""}
+{"product": "aistor", "kind": "negative", "query": "mc frobnicate", "expect": [], "must": ""}
+{"product": "python", "kind": "negative", "query": "asyncio.NonexistentThing", "expect": [], "must": ""}
+{"product": "rust", "kind": "negative", "query": "Iterator::teleport", "expect": [], "must": ""}
+{"product": "typescript", "kind": "negative", "query": "keyof-nonexistent-operator", "expect": [], "must": ""}
+{"product": "claude", "kind": "negative", "query": "zorbulate hooks", "expect": [], "must": ""}
+{"product": "claude-api", "kind": "negative", "query": "quantum_cache_control", "expect": [], "must": ""}
+{"product": "codex", "kind": "negative", "query": "flux capacitor mode", "expect": [], "must": ""}
+{"product": "antigravity", "kind": "negative", "query": "warpdrive persona", "expect": [], "must": ""}
+{"product": "deepseek", "kind": "negative", "query": "holographic_json_mode", "expect": [], "must": ""}
+{"product": "jev", "kind": "negative", "query": "ZorgQuestion", "expect": [], "must": ""}
+{"product": "directus", "kind": "negative", "query": "readItemsFromMars", "expect": [], "must": ""}
+{"product": "redis", "kind": "negative", "query": "HYPERSET", "expect": [], "must": ""}
