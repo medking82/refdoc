@@ -418,6 +418,8 @@ fn run_phrase(
             via,
             listed: c.listed,
             stale,
+            product: None,
+            score: c.score,
         });
         if hits.len() == q.limit as usize {
             break;
@@ -426,35 +428,40 @@ fn run_phrase(
     Ok(hits)
 }
 
-/// Ranked search; `Ok(None)` when the sidecar index is missing or stale.
-pub fn search_ranked(q: &Query, path: &Path) -> Result<Option<Value>> {
-    validate(q)?;
-    if !path.exists() || !ready(path) {
-        return Ok(None);
-    }
-    let open = |p: &Path| {
-        Connection::open_with_flags(
-            format!("file:{}?mode=ro", p.display()),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    };
-    let db = open(path)?;
-    let idx = open(&index_path(path))?;
-    db.execute_batch("BEGIN")?;
+fn open_ro(p: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        format!("file:{}?mode=ro", p.display()),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+/// One product's report and ranked hits; `None` when the product is not in the snapshot.
+struct ProductHits {
+    hits: Vec<Hit>,
+    report: Value,
+    catalog: &'static str,
+}
+
+fn product_hits(
+    q: &Query,
+    product: &str,
+    db: &Connection,
+    idx: &Connection,
+) -> Result<Option<ProductHits>> {
     let report: Option<String> = db
-        .query_row("SELECT report FROM sites WHERE site=?", [&q.product], |r| {
+        .query_row("SELECT report FROM sites WHERE site=?", [product], |r| {
             r.get(0)
         })
         .ok();
     let Some(report) = report else {
-        return Ok(Some(json!({"status": "not_indexed", "hits": []})));
+        return Ok(None);
     };
     let report: Value = serde_json::from_str(&report)?;
     let catalog = CATALOGS
         .iter()
-        .find(|(p, _)| *p == q.product)
+        .find(|(p, _)| *p == product)
         .map(|(_, c)| *c)
         .unwrap();
     let failed =
@@ -469,20 +476,136 @@ pub fn search_ranked(q: &Query, path: &Path) -> Result<Option<Value>> {
     } else {
         hints.chain(query).collect()
     };
+    let one = Query {
+        product: product.to_string(),
+        products: vec![],
+        ..q.clone()
+    };
     let mut hits = Vec::new();
     for (via, phrase) in phrases {
-        hits = run_phrase(q, &db, &idx, phrase, via, failed)?;
+        hits = run_phrase(&one, db, idx, phrase, via, failed)?;
         if !hits.is_empty() {
             break;
         }
     }
+    Ok(Some(ProductHits {
+        hits,
+        report,
+        catalog,
+    }))
+}
+
+/// Ranked search; `Ok(None)` when the sidecar index is missing or stale.
+pub fn search_ranked(q: &Query, path: &Path) -> Result<Option<Value>> {
+    validate(q)?;
+    if !path.exists() || !ready(path) {
+        return Ok(None);
+    }
+    let db = open_ro(path)?;
+    let idx = open_ro(&index_path(path))?;
+    db.execute_batch("BEGIN")?;
+    let Some(ph) = product_hits(q, &q.product, &db, &idx)? else {
+        return Ok(Some(json!({"status": "not_indexed", "hits": []})));
+    };
     Ok(Some(json!({
         "product": q.product,
+        "status": if ph.hits.is_empty() { "insufficient_evidence" } else { "matched" },
+        "hits": ph.hits,
+        "catalog": ph.catalog,
+        "last_run": ph.report["finished"],
+        "sync_errors": ph.report["errors"].as_object().map_or(0, |e| e.len()),
+        "engine": "ranked",
+        "note": NOTE,
+    })))
+}
+
+/// Up to four products (given, or chosen by their best hit), merged by one score and deduplicated.
+pub fn search_multi(q: &Query, path: &Path) -> Result<Option<Value>> {
+    validate(q)?;
+    if !path.exists() || !ready(path) {
+        return Ok(None);
+    }
+    let candidates: Vec<String> = if q.products.is_empty() {
+        CATALOGS.iter().map(|(p, _)| p.to_string()).collect()
+    } else {
+        q.products.clone()
+    };
+    // Products are independent: search them on parallel threads, each with its own read-only
+    // connections (rusqlite connections are not shared across threads).
+    let workers = candidates.len().clamp(1, 7);
+    let chunks: Vec<Vec<String>> = (0..workers)
+        .map(|w| {
+            candidates
+                .iter()
+                .skip(w)
+                .step_by(workers)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let results: Vec<Result<Vec<(String, ProductHits)>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                s.spawn(move || -> Result<Vec<(String, ProductHits)>> {
+                    let db = open_ro(path)?;
+                    let idx = open_ro(&index_path(path))?;
+                    db.execute_batch("BEGIN")?;
+                    let mut out = Vec::new();
+                    for p in chunk {
+                        if let Some(ph) = product_hits(q, p, &db, &idx)? {
+                            if !ph.hits.is_empty() {
+                                out.push((p.clone(), ph));
+                            }
+                        }
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("search thread panicked")))
+            })
+            .collect()
+    });
+    let mut found: Vec<(String, ProductHits)> = Vec::new();
+    for r in results {
+        found.extend(r?);
+    }
+    // Deterministic order before the stable score sort: catalog order.
+    found.sort_by_key(|(p, _)| CATALOGS.iter().position(|(c, _)| c == p));
+    let best = |ph: &ProductHits| ph.hits.iter().map(|h| h.score).fold(f64::MIN, f64::max);
+    found.sort_by(|a, b| {
+        best(&b.1)
+            .partial_cmp(&best(&a.1))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    found.truncate(4);
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut sync_errors = 0;
+    for (p, ph) in &mut found {
+        sync_errors += ph.report["errors"].as_object().map_or(0, |e| e.len());
+        for mut h in std::mem::take(&mut ph.hits) {
+            h.product = Some(p.clone());
+            hits.push(h);
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut seen = HashSet::new();
+    hits.retain(|h| seen.insert(h.url.clone()));
+    hits.truncate(q.limit as usize);
+    Ok(Some(json!({
+        "products": found.iter().map(|(p, _)| p).collect::<Vec<_>>(),
         "status": if hits.is_empty() { "insufficient_evidence" } else { "matched" },
         "hits": hits,
-        "catalog": catalog,
-        "last_run": report["finished"],
-        "sync_errors": report["errors"].as_object().map_or(0, |e| e.len()),
+        "sync_errors": sync_errors,
         "engine": "ranked",
         "note": NOTE,
     })))

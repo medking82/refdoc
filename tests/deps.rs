@@ -501,10 +501,12 @@ fn two_importers_get_their_own_version_and_source() {
     assert!(app["directory"]
         .as_str()
         .unwrap()
+        .replace('\\', "/")
         .ends_with("app/node_modules/foo"));
     assert!(worker["directory"]
         .as_str()
         .unwrap()
+        .replace('\\', "/")
         .ends_with("worker/node_modules/foo"));
     assert!(app["hits"][0]["snippet"]
         .as_str()

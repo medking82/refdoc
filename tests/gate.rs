@@ -505,6 +505,18 @@ fn query_official_hit_has_no_receipt_and_miss_does() {
 }
 
 #[test]
+fn cross_product_miss_has_no_receipt() {
+    let fx = Fx::new("official-auto");
+    fx.official();
+    let r = local(&fx.cfg, "query_official", &json!({"query": "zzzMissing"})).unwrap();
+    assert_eq!(r["status"], "insufficient_evidence");
+    assert!(
+        r.get("receipt").is_none(),
+        "Context7 needs one named library: {r}"
+    );
+}
+
+#[test]
 fn query_official_not_indexed_is_not_a_miss() {
     let fx = Fx::new("official-missing-db"); // no official.sqlite at all
     let r = local(

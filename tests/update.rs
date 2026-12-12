@@ -31,6 +31,7 @@ fn ok(body: &str, etag: &str) -> anyhow::Result<Reply> {
 fn lookup(path: &Path, product: &str, query: &str, hints: &[&str]) -> Value {
     let q = Query {
         product: product.into(),
+        products: vec![],
         query: query.into(),
         hints: hints.iter().map(|s| s.to_string()).collect(),
         limit: 5,

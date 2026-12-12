@@ -33,12 +33,12 @@ def validate():
     print('invalid:', bad)
     return bad
 
-def run(binary, limit=5, split=None):
+def run(binary, limit=5, split=None, auto=False):
     rows = []
     for c in load(split):
-        args = dict(product=c['product'], query=c['query'], limit=limit)
+        args = dict(query=c['query'], limit=limit) if auto else dict(product=c['product'], query=c['query'], limit=limit)
         p = subprocess.run([binary, 'query_official', json.dumps(args)], capture_output=True, text=True)
-        out = json.loads(p.stdout)
+        out = json.loads(p.stdout) if p.returncode == 0 else {'status': 'error', 'hits': []}
         urls = [h['url'] for h in out.get('hits', [])]
         rank = next((i + 1 for i, u in enumerate(urls) if any(e in u for e in c['expect'])), None) if c['expect'] else None
         rows.append((c, out.get('status'), rank))
@@ -69,10 +69,11 @@ if __name__ == '__main__':
     ap.add_argument('--bin', default=str(BIN))
     ap.add_argument('--misses', action='store_true')
     ap.add_argument('--split', choices=['dev', 'test'])
+    ap.add_argument('--auto', action='store_true', help='omit the product: cross-product search')
     a = ap.parse_args()
     if a.mode == 'validate':
         sys.exit(1 if validate() else 0)
-    rows = run(a.bin, split=a.split)
+    rows = run(a.bin, split=a.split, auto=a.auto)
     print(report(rows))
     if a.misses:
         for c, s, r in rows:

@@ -51,7 +51,12 @@ pub const CATALOGS: [(&str, &str); 14] = [
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query {
+    /// One product; empty means cross-product search (see `products`).
+    #[serde(default)]
     pub product: String,
+    /// Up to four products for a cross-product search; empty with no `product` = choose automatically.
+    #[serde(default)]
+    pub products: Vec<String>,
     pub query: String,
     #[serde(default)]
     pub hints: Vec<String>,
@@ -79,6 +84,12 @@ pub struct Hit {
     pub via: &'static str,
     pub listed: bool,
     pub stale: bool,
+    /// Set on cross-product results only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    /// Ranking score used to merge products; not part of the output.
+    #[serde(skip)]
+    pub score: f64,
 }
 
 pub fn default_db() -> PathBuf {
@@ -103,7 +114,14 @@ pub(crate) fn find_all(re: &Regex, text: &str, max: usize) -> Vec<String> {
 }
 
 pub(crate) fn validate(q: &Query) -> Result<()> {
-    if !CATALOGS.iter().any(|(p, _)| *p == q.product) {
+    let known = |p: &String| CATALOGS.iter().any(|(c, _)| c == p);
+    if q.product.is_empty() {
+        let unique: std::collections::BTreeSet<&String> = q.products.iter().collect();
+        if q.products.len() > 4 || unique.len() != q.products.len() || !q.products.iter().all(known)
+        {
+            bail!("products: at most four distinct official products");
+        }
+    } else if !known(&q.product) || !q.products.is_empty() {
         bail!("supply one official product and known arguments");
     }
     let n = q.query.chars().count();
@@ -191,6 +209,21 @@ pub(crate) fn value(row: &rusqlite::Row, idx: usize) -> Result<Value> {
 
 /// Ranked search when the sidecar index is current, otherwise the exact legacy search.
 pub fn search(q: &Query, path: &Path) -> Result<Value> {
+    if q.product.is_empty() {
+        validate(q)?;
+        let mut out = match (std::env::var_os("REFDOC_LEGACY").is_none())
+            .then(|| rank::search_multi(q, path))
+            .transpose()?
+            .flatten()
+        {
+            Some(v) => v,
+            None => search_multi_legacy(q, path)?,
+        };
+        if let Some(t) = q.max_tokens {
+            trim_to_budget(&mut out, t as usize * 4);
+        }
+        return Ok(out);
+    }
     let mut out = match (std::env::var_os("REFDOC_LEGACY").is_none())
         .then(|| rank::search_ranked(q, path))
         .transpose()?
@@ -222,6 +255,40 @@ fn trim_to_budget(out: &mut Value, chars: usize) {
             }
         }
     }
+}
+
+/// Cross-product search without the ranked index: exact search per product, in product order.
+fn search_multi_legacy(q: &Query, path: &Path) -> Result<Value> {
+    let products: Vec<String> = if q.products.is_empty() {
+        CATALOGS.iter().map(|(p, _)| p.to_string()).collect()
+    } else {
+        q.products.clone()
+    };
+    let mut hits: Vec<Value> = Vec::new();
+    let mut chosen = Vec::new();
+    for p in products {
+        let one = Query {
+            product: p.clone(),
+            products: vec![],
+            ..q.clone()
+        };
+        let out = search_legacy(&one, path)?;
+        let found = out["hits"].as_array().cloned().unwrap_or_default();
+        if !found.is_empty() && chosen.len() < 4 {
+            chosen.push(p.clone());
+            for mut h in found {
+                if !hits.iter().any(|x| x["url"] == h["url"]) {
+                    h["product"] = json!(p);
+                    hits.push(h);
+                }
+            }
+        }
+    }
+    hits.truncate(q.limit as usize);
+    Ok(
+        json!({"products": chosen, "status": if hits.is_empty() { "insufficient_evidence" } else { "matched" },
+              "hits": hits, "note": NOTE}),
+    )
 }
 
 /// Exact AND search, identical to the Python `magpie-docs` ranking.
@@ -312,6 +379,8 @@ pub fn search_legacy(q: &Query, path: &Path) -> Result<Value> {
                 via,
                 listed,
                 stale,
+                product: None,
+                score: 0.0,
             });
             if hits.len() == q.limit as usize {
                 break;

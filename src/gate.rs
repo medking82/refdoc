@@ -141,6 +141,7 @@ fn lookup(cfg: &Config, tool: &str, args: &Value) -> Result<Value> {
     if CATALOGS.iter().any(|(p, _)| *p == product) {
         let q = Query {
             product: product.to_string(),
+            products: vec![],
             query: args["query"].as_str().unwrap_or_default().to_string(),
             hints: args
                 .get("hints")
@@ -194,7 +195,13 @@ pub fn local(cfg: &Config, tool: &str, args: &Value) -> Result<Value> {
         "unknown tool"
     );
     let mut result = lookup(cfg, tool, args)?;
-    if (tool == "query_docs" || tool == "query_official") && missing(&result) {
+    // Cross-product misses get no receipt: Context7 needs one named library, so retry with `product`.
+    let single = tool == "query_docs"
+        || args
+            .get("product")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty());
+    if single && missing(&result) {
         // Never forward a path, code, hint, URL or private name automatically.
         let db = open_db(cfg)?;
         let version = result.get("version").cloned().unwrap_or(Value::Null);

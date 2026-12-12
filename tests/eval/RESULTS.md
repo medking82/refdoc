@@ -23,3 +23,18 @@ Sidecar index: built in about 4 s, 232 MB.
 - One negative case was replaced after review: "teleportation hooks" is a real Claude Code feature, so it was not a valid negative.
 - Cases were written by hand against page URLs (checked by `eval.py validate`), not graded by a model, but a single author wrote all of them.
 - Remaining misses are semantic gaps without lexical overlap ("how long until a key expires" -> TTL, "number of items in a list" -> LLEN).
+
+## P6.1 Cross-product search (no product given)
+
+Command: `python3 tests/eval/eval.py run --auto [--split dev|test]`; the server searches all 14 products in parallel,
+keeps the best four and merges hits by one score (`tests/latency.py --auto` for latency).
+
+| | Recall@1 | Recall@3 | Recall@5 | MRR | false hits |
+|---|---|---|---|---|---|
+| product given (reference) | 0.856 | 0.966 | 0.966 | 0.905 | 0/15 |
+| no product, all | 0.767 | 0.925 | 0.952 | 0.845 | 0/15 |
+| no product, dev | 0.753 | 0.904 | 0.932 | 0.825 | 0/8 |
+| no product, test | 0.781 | 0.945 | 0.973 | 0.865 | 0/7 |
+
+Gate: Recall@3 >= 0.90 with no false hits: met. Latency: median 22.5 ms, p90 32.9 ms (product given: 8.1 ms).
+Cross-product misses issue no Context7 receipt; the caller retries with one `product`.

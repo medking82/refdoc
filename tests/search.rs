@@ -67,6 +67,7 @@ fn fixture(name: &str) -> PathBuf {
 fn q(query: &str, hints: &[&str]) -> Query {
     Query {
         product: "nextjs".into(),
+        products: vec![],
         query: query.into(),
         hints: hints.iter().map(|s| s.to_string()).collect(),
         limit: 5,
@@ -182,6 +183,68 @@ mod ranked {
         let out = search(&q("如何核对这个接口", &["revalidatePath"]), &path).unwrap();
         assert_eq!(out["hits"][0]["via"], "hint", "{out}");
         assert_eq!(out["hits"][0]["title"], "revalidatePath");
+    }
+
+    /// Adds a Redis page (and site row) to a fixture so cross-product search has two products.
+    fn with_redis(name: &str) -> PathBuf {
+        let path = fixture(name);
+        let db = Connection::open(&path).unwrap();
+        let now = "2999-01-01T00:00:00+00:00";
+        db.execute(
+            "INSERT INTO sites VALUES('redis',?,?,NULL,?)",
+            (
+                now,
+                "https://redis.io/docs/latest/sitemap.xml",
+                r#"{"errors":{},"finished":"2999-01-01T00:00:00+00:00"}"#,
+            ),
+        )
+        .unwrap();
+        db.execute("INSERT INTO pages(rowid,url,site,digest,body,checked,changed,listed) VALUES(20,'https://redis.io/docs/latest/commands/expire/','redis','d20','Set a timeout on key. After the timeout has expired, the key will be deleted.',?,?,1)", (now, now)).unwrap();
+        db.execute("INSERT INTO indexed VALUES(20,'d20',?,?)", (now, now))
+            .unwrap();
+        db.execute("INSERT INTO parts VALUES('EXPIRE','','Set a timeout on key. After the timeout has expired, the key will be deleted.',20,1)", []).unwrap();
+        db.execute("INSERT INTO blocks VALUES(20, last_insert_rowid())", [])
+            .unwrap();
+        drop(db);
+        index::build(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn cross_product_search_picks_the_right_product_and_labels_hits() {
+        let path = with_redis("multi1");
+        let mut query = q("set a timeout so the key expires", &[]);
+        query.product = String::new();
+        let out = search(&query, &path).unwrap();
+        assert_eq!(out["hits"][0]["product"], "redis", "{out}");
+        assert_eq!(out["hits"][0]["title"], "EXPIRE");
+        query.query = "revalidatePath".into();
+        let out = search(&query, &path).unwrap();
+        assert_eq!(out["hits"][0]["product"], "nextjs");
+        assert_eq!(out["products"][0], "nextjs");
+        // Explicit products restrict the search.
+        query.products = vec!["redis".into()];
+        assert_eq!(
+            search(&query, &path).unwrap()["status"],
+            "insufficient_evidence"
+        );
+    }
+
+    #[test]
+    fn cross_product_arguments_are_validated() {
+        let path = with_redis("multi2");
+        let mut query = q("x", &[]);
+        query.products = vec!["redis".into()]; // both product and products
+        assert!(search(&query, &path).is_err());
+        query.product = String::new();
+        query.products = vec!["redis".into(), "redis".into()];
+        assert!(search(&query, &path).is_err());
+        query.products = ["redis", "nextjs", "rust", "python", "claude"]
+            .map(String::from)
+            .to_vec();
+        assert!(search(&query, &path).is_err());
+        query.products = vec!["nope".into()];
+        assert!(search(&query, &path).is_err());
     }
 
     #[test]
