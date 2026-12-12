@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 struct Fx {
     cfg: Config,
+    #[cfg_attr(not(unix), allow(dead_code))] // only the Unix symlink and hard-link tests use it
     home: PathBuf,
     app: PathBuf,
     worker: PathBuf,
