@@ -262,11 +262,12 @@ static REDIS: LazyLock<Regex> = LazyLock::new(|| {
 static TS_HREF: LazyLock<Regex> = LazyLock::new(|| re(r##"href="(/docs/handbook/[^"#]+\.html)""##));
 static RUST_HREF: LazyLock<Regex> =
     LazyLock::new(|| re(r#"href="((?:\w+/)?index\.html|primitive\.\w+\.html)""#));
+// The catalog listed `/docs/raw/<page>.md` until December 2026 and `/docs/<page>.md` since.
 static DIRECTUS: LazyLock<Regex> =
-    LazyLock::new(|| re(r"\]\((https://directus.com/docs/raw/[^)]+\.md)\)"));
+    LazyLock::new(|| re(r"\]\((https://directus.com/docs/[^)]+\.md)\)"));
 static MANUAL_PATH: LazyLock<Regex> = LazyLock::new(|| re(r"^/[a-zA-Z0-9_./-]+$"));
 static DIRECTUS_STUB: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^/docs/raw/tutorials/(?:migration|projects|tips-and-tricks|workflows)\.md$")
+    re(r"^/docs/(?:raw/)?tutorials/(?:migration|projects|tips-and-tricks|workflows)\.md$")
 });
 
 /// Link selection for the developer manuals (Python `manuals.links`).
@@ -499,6 +500,8 @@ fn article_html(site: &str, raw: &str) -> Result<String> {
 static HEAD_JOIN: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^(#{1,6})[ \t]*\n+\s*"));
 static NOT_MD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^\s*<(?:!doctype|html)"));
 static FRONT_TITLE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^title: (.+)$"));
+static TAG: LazyLock<Regex> = LazyLock::new(|| re(r"<[^<>\n]{0,200}>"));
+static FRONT_DESC: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^description: (.+)$"));
 static FIRST_H1: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^# [^\n]+"));
 static ERROR_H1: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)^# (?:404|Not Found|Page Not Found|Just a moment|Access Denied)\b"));
@@ -527,8 +530,19 @@ pub fn normalize(site: &str, raw: &str, url: &str) -> Result<String> {
         let (front, rest) = text.split_once("\n---\n").unwrap();
         let title = FRONT_TITLE.captures(front).map(|c| c[1].to_string());
         let mut rest = py_strip(rest).to_string();
+        // Directus lists navigation categories as pages: a title in the front matter, then
+        // nothing or only component tags. Anything else that is short stays an error below.
+        if site == "directus" && title.is_some() && py_strip(&TAG.replace_all(&rest, "")).is_empty()
+        {
+            return Err(invalid(STUB));
+        }
         if let Some(t) = title {
             if !rest.starts_with("# ") {
+                // Directus keeps the page summary in the front matter (its former raw format
+                // printed it as a quote under the title).
+                if let Some(d) = FRONT_DESC.captures(front).filter(|_| site == "directus") {
+                    rest = format!("> {}\n\n{rest}", d[1].trim_matches(['"', '\'']));
+                }
                 rest = format!("# {}\n\n{rest}", t.trim_matches(['"', '\'']));
             }
         }
@@ -765,9 +779,57 @@ struct Previous {
     size: i64,
 }
 
+/// `(body, digest, ETag, Last-Modified, lost more than 60% of the stored text)`.
+type Fetched = (String, String, String, String, bool);
+
 enum Outcome {
     Skip,
     Reply(Result<Reply>),
+}
+
+/// How long a much shorter page must stay unchanged before it replaces the stored copy.
+const HOLD_SECS: i64 = 20 * 3600;
+const HELD: &str = "held: document shrank more than 60%";
+const STUB: &str = "navigation stub";
+
+fn epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn held_table(db: &Connection) -> Result<()> {
+    // Extra table in the shared snapshot; the Python updater ignores it.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS refdoc_held(url TEXT PRIMARY KEY, digest, first_seen INTEGER)",
+    )?;
+    Ok(())
+}
+
+/// Directus moved every page from `/docs/raw/<page>.md` to `/docs/<page>.md`. Give the stored row
+/// the listed URL before fetching, so the page keeps its history: the new text is compared with
+/// the old one (shrink guard, `previous`) and no second copy appears in a search. The validators
+/// belonged to the old URL and are dropped.
+fn adopt_directus_urls(db: &Connection, targets: &[String]) -> Result<i64> {
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let mut n = 0;
+    for new in targets.iter().filter(|u| !u.contains("/docs/raw/")) {
+        let raw = new.replacen("/docs/", "/docs/raw/", 1);
+        n += tx.execute(
+            "UPDATE pages SET url=?1,etag=NULL,modified=NULL WHERE url=?2 AND site='directus'
+             AND NOT EXISTS (SELECT 1 FROM pages WHERE url=?1)",
+            (new, &raw),
+        )? as i64;
+        tx.execute("DELETE FROM refdoc_held WHERE url=?", [&raw])?;
+    }
+    tx.commit()?;
+    Ok(n)
+}
+
+/// More than this many pages of one site failing, held or turning into stubs is not a hiccup.
+fn tolerated(listed: usize) -> usize {
+    3.max(listed / 50)
 }
 
 /// Sync one site (Python `reference.sync_site`).
@@ -795,12 +857,18 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
         "identical",
         "skipped",
         "unlisted",
+        "moved",
     ]
     .map(|k| (k, 0))
     .into();
     let mut listed: Option<usize> = None;
     let mut interrupted = false;
+    let mut held = Map::new();
+    // Held pages whose short text is old enough to accept: `(url, body, digest, etag, modified)`.
+    let mut ripe: Vec<(String, String, String, String, String)> = Vec::new();
+    let mut stubs: BTreeSet<String> = BTreeSet::new();
     let db = connect(path)?;
+    held_table(&db)?;
     let old: Option<String> = db
         .query_row("SELECT catalog FROM sites WHERE site=?", [site], |r| {
             r.get(0)
@@ -826,7 +894,7 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
         }
         Ok((targets, pages))
     })();
-    let (targets, manifest, pages) = match attempt {
+    let (targets, mut manifest, pages) = match attempt {
         Ok((t, p)) => {
             listed = Some(t.len());
             let m = py_json_list(&t);
@@ -841,6 +909,9 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
             )
         }
     };
+    if site == "directus" {
+        *count.get_mut("moved").unwrap() += adopt_directus_urls(&db, &targets)?;
+    }
     let mut previous: HashMap<String, Previous> = HashMap::new();
     {
         let mut stmt = db.prepare(
@@ -866,6 +937,7 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
         let tx = db.unchecked_transaction()?;
         for url in previous.keys().filter(|u| !wanted.contains(u)) {
             tx.execute("UPDATE pages SET listed=0 WHERE url=?", [url])?;
+            tx.execute("DELETE FROM refdoc_held WHERE url=?", [url])?;
             *count.get_mut("unlisted").unwrap() += 1;
         }
         tx.commit()?;
@@ -893,7 +965,26 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
         let (etag, modified) = row.map_or((String::new(), String::new()), |r| {
             (r.etag.clone(), r.modified.clone())
         });
-        Outcome::Reply(fetch(url, &etag, &modified))
+        let reply = fetch(url, &etag, &modified);
+        // Directus redirects a few listed Markdown URLs to HTML; the former raw URL still serves them.
+        if site == "directus" && !url.contains("/docs/raw/") {
+            let moved = reply.as_ref().err().is_some_and(|e| {
+                e.downcast_ref::<HttpError>()
+                    .is_some_and(|h| (300..400).contains(&h.0) || h.0 == 404)
+            });
+            if moved {
+                if polite && std::env::var_os("REFDOC_REPLAY").is_none() {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                match fetch(&url.replacen("/docs/", "/docs/raw/", 1), "", "") {
+                    Ok(Some(found)) => return Outcome::Reply(Ok(Some(found))),
+                    // A rate limit must stop the site, not hide behind the first error.
+                    Err(e) if is_429(&e) => return Outcome::Reply(Err(e)),
+                    _ => {}
+                }
+            }
+        }
+        Outcome::Reply(reply)
     };
     'batches: for (b, batch) in targets.chunks(workers).enumerate() {
         let replies: Vec<Outcome> = if workers == 1 {
@@ -921,7 +1012,7 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
                 Outcome::Reply(r) => r,
             };
             let checked = now();
-            let parsed = (|| -> Result<Option<(String, String, String, String)>> {
+            let parsed = (|| -> Result<Option<Fetched>> {
                 let Some((raw, etag, modified)) = reply? else {
                     if row.is_some() {
                         return Ok(None);
@@ -931,13 +1022,46 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
                 let raw = decode(&raw)?;
                 let body = normalize(site, &raw, url)?;
                 let digest = crate::archive::hex(&Sha256::digest(body.as_bytes()));
-                if let Some(r) = row {
-                    if (chars(&body) as f64) < r.size as f64 * 0.4 {
-                        return Err(invalid("document shrank more than 60%"));
-                    }
-                }
-                Ok(Some((body, digest, etag, modified)))
+                let shrank = row.is_some_and(|r| (chars(&body) as f64) < r.size as f64 * 0.4);
+                Ok(Some((body, digest, etag, modified, shrank)))
             })();
+            // A page that lost more than 60% of its text keeps the stored copy until the same
+            // short text has been served for HOLD_SECS: an outage page must not replace a manual,
+            // but a real rewrite must not stay an error forever.
+            let parsed = match parsed {
+                Ok(Some((body, digest, etag, modified, true))) => {
+                    let pending: Option<(String, i64)> = db
+                        .query_row(
+                            "SELECT digest,first_seen FROM refdoc_held WHERE url=?",
+                            [url],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let since = match pending {
+                        Some((d, t)) if d == digest => t,
+                        _ => epoch(),
+                    };
+                    db.execute(
+                        "INSERT OR REPLACE INTO refdoc_held VALUES(?,?,?)",
+                        (url, &digest, since),
+                    )?;
+                    db.execute("UPDATE pages SET error=?,listed=1 WHERE url=?", (HELD, url))?;
+                    held.insert(url.clone(), json!(HELD));
+                    // Old enough to accept, but only once the whole site has been seen.
+                    if epoch() - since >= HOLD_SECS {
+                        ripe.push((url.clone(), body, digest, etag, modified));
+                    }
+                    continue;
+                }
+                Ok(Some((body, digest, etag, modified, false))) => {
+                    Ok(Some((body, digest, etag, modified)))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            if parsed.is_ok() {
+                db.execute("DELETE FROM refdoc_held WHERE url=?", [url])?;
+            }
             match parsed {
                 Ok(None) => {
                     db.execute(
@@ -964,8 +1088,13 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
                 }
                 Err(e) => {
                     let why = reason(&e);
+                    if why == STUB {
+                        stubs.insert(url.clone());
+                        continue;
+                    }
                     errors.insert(url.clone(), json!(why));
                     db.execute("UPDATE pages SET error=?,listed=1 WHERE url=?", (&why, url))?;
+                    db.execute("DELETE FROM refdoc_held WHERE url=?", [url])?;
                     if is_429(&e) {
                         interrupted = true;
                         let tx = db.unchecked_transaction()?;
@@ -982,11 +1111,50 @@ fn sync(site: &str, path: &Path, fetch: Fetch, failed_only: bool, polite: bool) 
             }
         }
     }
+    // Many pages shrinking together is an outage or a block page, however long it lasts: accept
+    // none (the site then counts as failed) until they recover or someone looks. The count is
+    // taken after every page was fetched, so the catalog order cannot let some through.
+    if held.len() <= tolerated(targets.len()) && !interrupted {
+        let at = now();
+        for (url, body, digest, etag, modified) in ripe {
+            db.execute(
+                "UPDATE pages SET previous=body,body=?,digest=?,checked=?,changed=?,etag=?,modified=?,error=NULL,listed=1 WHERE url=?",
+                (&body, &digest, &at, &at, &etag, &modified, &url),
+            )?;
+            db.execute("DELETE FROM refdoc_held WHERE url=?", [&url])?;
+            held.remove(&url);
+            *count.get_mut("changed").unwrap() += 1;
+        }
+    }
+    // A few navigation stubs are dropped from the catalog (a stored copy becomes unlisted, never
+    // deleted). Many at once means the site is serving something else: report them as errors.
+    if stubs.len() > tolerated(targets.len()) {
+        for url in &stubs {
+            errors.insert(url.clone(), json!(STUB));
+            db.execute("UPDATE pages SET error=?,listed=1 WHERE url=?", (STUB, url))?;
+        }
+    } else if !stubs.is_empty() {
+        for url in &stubs {
+            *count.get_mut("skipped").unwrap() += 1;
+            if db.execute("UPDATE pages SET listed=0,error=NULL WHERE url=?", [url])? > 0 {
+                *count.get_mut("unlisted").unwrap() += 1;
+            }
+            db.execute("DELETE FROM refdoc_held WHERE url=?", [url])?;
+        }
+        let kept: Vec<String> = targets
+            .iter()
+            .filter(|u| !stubs.contains(*u))
+            .cloned()
+            .collect();
+        listed = Some(kept.len());
+        manifest = py_json_list(&kept);
+    }
     let mut report = Map::new();
     for (k, v) in count {
         report.insert(k.into(), json!(v));
     }
     report.insert("errors".into(), Value::Object(errors));
+    report.insert("held".into(), Value::Object(held));
     if let Some(n) = listed {
         report.insert("listed".into(), json!(n));
     }
@@ -1139,14 +1307,36 @@ pub fn sync_is_clean(report: &Value) -> bool {
     report["errors"].as_object().is_some_and(|e| e.is_empty()) && report["interrupted"] != true
 }
 
+/// Whether a site's sync counts as failed for the exit status: its catalog could not be read, it
+/// was cut short by 429, every listed page failed, or more pages failed or were held (counted
+/// together) than a hiccup explains (over three and over 2% of the catalog). Fewer are warnings: stored copies are
+/// kept, flagged stale and retried on the next run.
+pub fn sync_failed(site: &str, report: &Value) -> bool {
+    let size = |k: &str| report[k].as_object().map_or(0, |e| e.len());
+    let (n, held) = (size("errors"), size("held"));
+    let listed = report["listed"].as_u64().unwrap_or(0) as usize;
+    report["errors"].get(catalog_of(site)).is_some()
+        || report["interrupted"] == true
+        || (n > 0 && n >= listed)
+        || n + held > tolerated(listed)
+}
+
+/// `--strict`: any page error or held page fails the run.
+pub fn sync_has_warnings(report: &Value) -> bool {
+    ["errors", "held"]
+        .iter()
+        .any(|k| report[*k].as_object().is_some_and(|e| !e.is_empty()))
+}
+
 /// `refdoc update`: sync the selected sites (six in parallel), then rebuild the index.
-/// Returns `false` when any site reported an error.
+/// Returns `false` when a site failed (`sync_failed`), or with `strict` when any page failed.
 pub fn run(
     path: &Path,
     sites: &[String],
     failed_only: bool,
     index_only: bool,
     if_changed: bool,
+    strict: bool,
 ) -> Result<bool> {
     let lock_path = path.with_extension("lock");
     if let Some(parent) = path.parent() {
@@ -1217,6 +1407,7 @@ pub fn run(
         }
     }
     let any_error = std::sync::atomic::AtomicBool::new(false);
+    let warnings = std::sync::atomic::AtomicUsize::new(0);
     let changes = if if_changed {
         let owned: Vec<String> = selected.iter().map(|s| s.to_string()).collect();
         let c = catalog_changes(path, &fetch, &owned)?;
@@ -1249,14 +1440,21 @@ pub fn run(
                             }
                             let mut line = r.clone();
                             line["errors"] = json!(errs.len());
+                            line["held"] = json!(r["held"].as_object().map_or(0, |h| h.len()));
                             line["sample"] = json!(errs
                                 .iter()
                                 .take(3)
                                 .map(|(k, v)| json!([k, v]))
                                 .collect::<Vec<_>>());
                             println!("{site} {line}");
-                            if !errs.is_empty() {
+                            if sync_failed(site, &r) || (strict && sync_has_warnings(&r)) {
                                 any_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                let held = r["held"].as_object().map_or(0, |h| h.len());
+                                warnings.fetch_add(
+                                    errs.len() + held,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                             }
                         }
                         Err(e) => {
@@ -1276,5 +1474,9 @@ pub fn run(
         .collect();
     save_catalog_state(path, &done)?;
     println!("reindexed {}", rebuild(path)?);
+    let warnings = warnings.into_inner();
+    if warnings > 0 {
+        println!("warning: {warnings} page(s) failed or are held; stored copies stay and are retried on the next run");
+    }
     Ok(!any_error.into_inner())
 }

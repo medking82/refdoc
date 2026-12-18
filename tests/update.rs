@@ -2,7 +2,7 @@
 
 use refdoc::update::{
     catalog_changes, links, next_pages, normalize, python_pages, rebuild, save_catalog_state,
-    status, sync_site, HttpError, Reply, CATALOG_URLS,
+    status, sync_failed, sync_has_warnings, sync_site, HttpError, Reply, CATALOG_URLS,
 };
 use refdoc::{search_legacy, Query};
 use serde_json::Value;
@@ -569,4 +569,629 @@ fn catalog_state_needs_a_fully_clean_sync() {
         !sync_is_clean(&json!({"errors": {}, "interrupted": true})),
         "429: retry next hour"
     );
+}
+
+#[test]
+fn directus_catalog_without_raw_prefix() {
+    let d = links(
+        "directus",
+        "[all](https://directus.com/docs/llms-full.txt) [a](https://directus.com/docs/guides/items.md) \
+         [old](https://directus.com/docs/raw/guides/old.md) [m](https://directus.com/docs/mcp) \
+         [stub](https://directus.com/docs/tutorials/workflows.md) [b](https://bad.test/x.md)",
+    );
+    assert_eq!(
+        d.into_iter().collect::<Vec<_>>(),
+        [
+            "https://directus.com/docs/guides/items.md",
+            "https://directus.com/docs/raw/guides/old.md"
+        ]
+    );
+}
+
+const DX: &str = "https://directus.com/docs";
+
+/// `(body, ETag)` or an HTTP status.
+type Served = Result<(String, String), u16>;
+
+/// Scripted Directus: a catalog and one reply per URL (missing URL = HTTP 404).
+struct Directus {
+    index: Mutex<String>,
+    pages: Mutex<std::collections::HashMap<String, Served>>,
+    requests: Mutex<Vec<(String, String)>>,
+}
+
+impl Directus {
+    fn new() -> Directus {
+        Directus {
+            index: Mutex::default(),
+            pages: Mutex::default(),
+            requests: Mutex::default(),
+        }
+    }
+    fn list(&self, paths: &[&str]) {
+        *self.index.lock().unwrap() = paths.iter().map(|p| format!("[x]({DX}{p}) ")).collect();
+    }
+    fn serve(&self, path: &str, body: &str, etag: &str) {
+        self.pages
+            .lock()
+            .unwrap()
+            .insert(format!("{DX}{path}"), Ok((body.into(), etag.into())));
+    }
+    fn fail(&self, path: &str, code: u16) {
+        self.pages
+            .lock()
+            .unwrap()
+            .insert(format!("{DX}{path}"), Err(code));
+    }
+    fn sync(&self, path: &Path) -> Value {
+        let fetch = |url: &str, etag: &str, _: &str| {
+            if url == catalog("directus") {
+                return ok(&self.index.lock().unwrap(), "");
+            }
+            self.requests
+                .lock()
+                .unwrap()
+                .push((url.to_string(), etag.to_string()));
+            match self.pages.lock().unwrap().get(url) {
+                Some(Ok((body, tag))) => ok(body, tag),
+                Some(Err(code)) => Err(HttpError(*code).into()),
+                None => Err(HttpError(404).into()),
+            }
+        };
+        sync_site("directus", path, &fetch, false).unwrap()
+    }
+}
+
+fn manual(topic: &str) -> String {
+    format!(
+        "# {topic}\n\n{}",
+        format!("Read {topic} with readItems and createDirectus from the SDK. ").repeat(30)
+    )
+}
+
+fn rows(path: &Path, sql: &str) -> Vec<(String, i64)> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = db.prepare(sql).unwrap();
+    let out = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    out
+}
+
+#[test]
+fn directus_pages_keep_their_row_when_the_url_loses_raw() {
+    let path = tmp("directus-move");
+    let dx = Directus::new();
+    dx.list(&["/raw/guides/items.md", "/raw/guides/files.md"]);
+    dx.serve("/raw/guides/items.md", &manual("items"), "r1");
+    dx.serve("/raw/guides/files.md", &manual("files"), "r2");
+    assert_eq!(dx.sync(&path)["added"], 2);
+    rebuild(&path).unwrap();
+    let before = rows(&path, "SELECT url,rowid FROM pages ORDER BY rowid");
+    // The vendor now lists the same pages without /raw/, with reworded text.
+    dx.list(&["/guides/items.md", "/guides/files.md"]);
+    dx.serve(
+        "/guides/items.md",
+        &manual("items").replace("Read", "Fetch"),
+        "n1",
+    );
+    dx.serve(
+        "/guides/files.md",
+        &manual("files").replace("Read", "Fetch"),
+        "n2",
+    );
+    dx.requests.lock().unwrap().clear();
+    let r = dx.sync(&path);
+    assert_eq!(
+        (
+            r["moved"].as_i64(),
+            r["changed"].as_i64(),
+            r["added"].as_i64(),
+            r["unlisted"].as_i64()
+        ),
+        (Some(2), Some(2), Some(0), Some(0)),
+        "{r}"
+    );
+    // Same rows under the listed URLs; the old URL's validators are not sent to the new URL.
+    let after = rows(&path, "SELECT url,rowid FROM pages ORDER BY rowid");
+    assert_eq!(
+        after.iter().map(|r| r.1).collect::<Vec<_>>(),
+        before.iter().map(|r| r.1).collect::<Vec<_>>()
+    );
+    assert!(after.iter().all(|r| !r.0.contains("/raw/")), "{after:?}");
+    assert!(dx
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(u, etag)| !u.contains("/raw/") && etag.is_empty()));
+    assert_eq!(rebuild(&path).unwrap(), 2);
+    let hits = lookup(&path, "directus", "readItems", &[])["hits"].clone();
+    let urls: Vec<&str> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["url"].as_str().unwrap())
+        .collect();
+    assert!(
+        !urls.is_empty() && urls.iter().all(|u| !u.contains("/raw/")),
+        "{urls:?}"
+    );
+}
+
+#[test]
+fn directus_move_cannot_lose_the_stored_manual() {
+    use refdoc::update::sync_is_clean;
+    let path = tmp("directus-outage");
+    let dx = Directus::new();
+    let pages = ["a", "b", "c", "d", "e"];
+    let raw: Vec<String> = pages
+        .iter()
+        .map(|p| format!("/raw/guides/{p}.md"))
+        .collect();
+    let new: Vec<String> = pages.iter().map(|p| format!("/guides/{p}.md")).collect();
+    dx.list(&raw.iter().map(String::as_str).collect::<Vec<_>>());
+    for p in &raw {
+        dx.serve(p, &manual(p), "");
+    }
+    assert_eq!(dx.sync(&path)["added"], 5);
+    let stored = rows(&path, "SELECT body,length(body) FROM pages ORDER BY rowid");
+    dx.list(&new.iter().map(String::as_str).collect::<Vec<_>>());
+    // The new URLs answer 200 with an outage page too short to be a document.
+    for p in &new {
+        dx.serve(p, "# Service unavailable\n\nRetry later.", "");
+    }
+    let r = dx.sync(&path);
+    assert_eq!(r["errors"].as_object().unwrap().len(), 5, "{r}");
+    assert!(!sync_is_clean(&r) && sync_failed("directus", &r));
+    assert_eq!(
+        rows(&path, "SELECT body,length(body) FROM pages ORDER BY rowid"),
+        stored
+    );
+    // A longer outage page passes as a document but is far shorter: all held, the site fails,
+    // and the hold never turns into an acceptance while the whole site looks like this.
+    for p in &new {
+        dx.serve(
+            p,
+            "# Service unavailable\n\nThe documentation is temporarily unavailable, retry later.",
+            "",
+        );
+    }
+    let r = dx.sync(&path);
+    assert_eq!(
+        (r["held"].as_object().unwrap().len(), r["changed"].as_i64()),
+        (5, Some(0)),
+        "{r}"
+    );
+    assert!(sync_failed("directus", &r) && sync_has_warnings(&r));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE refdoc_held SET first_seen=first_seen-90000", [])
+        .unwrap();
+    let r = dx.sync(&path);
+    assert_eq!(
+        (r["held"].as_object().unwrap().len(), r["changed"].as_i64()),
+        (5, Some(0)),
+        "{r}"
+    );
+    assert_eq!(
+        rows(&path, "SELECT body,length(body) FROM pages ORDER BY rowid"),
+        stored
+    );
+    let manifest = rows(&path, "SELECT catalog,1 FROM sites")[0].0.clone();
+    assert_eq!(manifest.matches(".md").count(), 5, "{manifest}");
+}
+
+#[test]
+fn directus_navigation_stub_and_redirected_page() {
+    let path = tmp("directus-stub");
+    let dx = Directus::new();
+    let stub =
+        "---\ntitle: Integrations\ndescription: Connect tools.\n---\n\n<IntegrationsList />\n";
+    dx.list(&[
+        "/guides/items.md",
+        "/guides/integrations.md",
+        "/tutorials/stripe.md",
+        "/tutorials/gone.md",
+    ]);
+    dx.serve("/guides/items.md", &manual("items"), "");
+    // A navigation category: front matter and a component tag, no text.
+    dx.serve("/guides/integrations.md", stub, "");
+    // The vendor redirects this Markdown URL to HTML; the old raw URL still serves it.
+    dx.fail("/tutorials/stripe.md", 301);
+    dx.serve(
+        "/raw/tutorials/stripe.md",
+        "# Stripe hook\n\nCreate new customers in Stripe from a custom hook.\n",
+        "s1",
+    );
+    // 404 with no raw copy either: an ordinary page error.
+    let r = dx.sync(&path);
+    assert_eq!(
+        r["errors"].as_object().unwrap().keys().collect::<Vec<_>>(),
+        [&format!("{DX}/tutorials/gone.md")],
+        "{r}"
+    );
+    assert_eq!(
+        (
+            r["added"].as_i64(),
+            r["skipped"].as_i64(),
+            r["listed"].as_i64()
+        ),
+        (Some(2), Some(1), Some(3)),
+        "{r}"
+    );
+    assert!(
+        !sync_failed("directus", &r),
+        "one page of three is a warning"
+    );
+    assert!(sync_has_warnings(&r), "--strict still fails on it");
+    rebuild(&path).unwrap();
+    let hit = lookup(&path, "directus", "Stripe customers hook", &[])["hits"][0].clone();
+    assert_eq!(hit["url"], format!("{DX}/tutorials/stripe.md"));
+    let manifest = rows(&path, "SELECT catalog,1 FROM sites")[0].0.clone();
+    assert!(
+        !manifest.contains("integrations") && manifest.contains("stripe.md"),
+        "{manifest}"
+    );
+    // A stored page that later becomes a stub is unlisted (kept, stale), not a permanent error.
+    dx.serve(
+        "/guides/items.md",
+        &stub.replace("Integrations", "Items"),
+        "",
+    );
+    let r = dx.sync(&path);
+    assert!(
+        r["errors"].get(format!("{DX}/guides/items.md")).is_none(),
+        "{r}"
+    );
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT url,listed FROM pages WHERE url LIKE '%items.md'"
+        ),
+        [(format!("{DX}/guides/items.md"), 0)]
+    );
+    assert!(!rows(&path, "SELECT catalog,1 FROM sites")[0]
+        .0
+        .contains("items.md"));
+    // Only this shape is a stub: other sites, and Directus pages without front matter, are errors.
+    let why = |site, raw| {
+        normalize(site, raw, "https://x/y.md")
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(why("jev", stub), "missing document");
+    assert_eq!(why("directus", stub), "navigation stub");
+    assert_eq!(
+        why("directus", "# Service unavailable\n\nRetry later."),
+        "missing document"
+    ); // The description from the front matter is part of the page, as it was in the raw format.
+    assert_eq!(
+        normalize(
+            "directus",
+            "---\ntitle: Extensions\ndescription: All about extensions\n---\n\nLearn about extensions\n",
+            "https://x/y.md"
+        )
+        .unwrap(),
+        "# Extensions\n\n> All about extensions\n\nLearn about extensions"
+    );
+}
+
+#[test]
+fn directus_many_stubs_are_an_outage_not_a_catalog_change() {
+    let path = tmp("directus-stubs");
+    let dx = Directus::new();
+    let paths: Vec<String> = (0..6).map(|i| format!("/guides/p{i}.md")).collect();
+    dx.list(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+    for p in &paths {
+        dx.serve(p, &manual(p), "");
+    }
+    assert_eq!(dx.sync(&path)["added"], 6);
+    for p in &paths {
+        dx.serve(p, "---\ntitle: Docs\n---\n\n<Maintenance />\n", "");
+    }
+    let r = dx.sync(&path);
+    assert_eq!(r["errors"].as_object().unwrap().len(), 6, "{r}");
+    assert!(sync_failed("directus", &r));
+    assert_eq!(
+        rows(&path, "SELECT url,listed FROM pages WHERE listed").len(),
+        6
+    );
+    assert_eq!(
+        rows(&path, "SELECT catalog,1 FROM sites")[0]
+            .0
+            .matches(".md")
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn directus_rate_limit_on_the_raw_fallback_stops_the_site() {
+    let path = tmp("directus-429");
+    let dx = Directus::new();
+    dx.list(&["/guides/a.md", "/guides/b.md", "/guides/c.md"]);
+    for p in ["a", "b", "c"] {
+        dx.fail(&format!("/guides/{p}.md"), 301);
+        dx.fail(&format!("/raw/guides/{p}.md"), 429);
+    }
+    let r = dx.sync(&path);
+    assert_eq!(r["interrupted"], true, "{r}");
+    assert_eq!(
+        dx.requests.lock().unwrap().len(),
+        2,
+        "one page, one fallback, then stop"
+    );
+    assert!(sync_failed("directus", &r));
+}
+
+#[test]
+fn persistent_shrink_is_held_then_accepted() {
+    use refdoc::update::sync_is_clean;
+    let path = tmp("shrink");
+    let jev = Jev::new();
+    let long = format!(
+        "{BODY}{}",
+        "More detail about the noul primitive. ".repeat(40)
+    );
+    let short = "# Noul\n\n## Response\nThe noul page moved; this stub keeps a short summary.\n";
+    jev.set(Some(&long), "v1");
+    jev.sync(&path);
+    rebuild(&path).unwrap();
+    let before = lookup(&path, "jev", "probability", &[])["hits"][0].clone();
+    // First sight of a much shorter page: keep the old text, flag it stale, not a failure.
+    jev.set(Some(short), "v2");
+    let r = jev.sync(&path);
+    assert!(r["errors"].as_object().unwrap().is_empty(), "{r}");
+    assert!(r["held"].get(URL).is_some(), "{r}");
+    assert!(sync_is_clean(&r) && !sync_failed("jev", &json_listed(&r, 900)));
+    assert!(sync_has_warnings(&r), "--strict reports a held page");
+    assert_eq!(rebuild(&path).unwrap(), 0);
+    let held = lookup(&path, "jev", "probability", &[])["hits"][0].clone();
+    assert_eq!(
+        (held["sha256"].clone(), held["stale"].clone()),
+        (before["sha256"].clone(), Value::Bool(true))
+    );
+    // Same short page a little later: still held, and the request still carries the validator of
+    // the stored copy, not of the rejected one.
+    assert!(jev.sync(&path)["held"].get(URL).is_some());
+    assert_eq!(jev.requests.lock().unwrap().last().unwrap().1, "v1");
+    // A different short page restarts the clock.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let age = |hours: i64| {
+        db.execute(
+            "UPDATE refdoc_held SET first_seen=first_seen-?",
+            [hours * 3600],
+        )
+        .unwrap();
+    };
+    age(30);
+    jev.set(Some(&short.replace("short summary", "brief summary")), "v3");
+    assert!(jev.sync(&path)["held"].get(URL).is_some());
+    // Unchanged for longer than the hold period: accepted as a normal change.
+    age(21);
+    let r = jev.sync(&path);
+    assert_eq!(r["changed"], 1, "{r}");
+    assert!(r["held"].as_object().unwrap().is_empty());
+    assert_eq!(rebuild(&path).unwrap(), 1);
+    let now = lookup(&path, "jev", "brief summary", &[])["hits"][0].clone();
+    assert_eq!(now["stale"], false);
+    assert_eq!(rows(&path, "SELECT url,first_seen FROM refdoc_held"), []);
+    assert_eq!(jev.sync(&path)["identical"], 1);
+    assert_eq!(jev.requests.lock().unwrap().last().unwrap().1, "v3");
+}
+
+fn json_listed(report: &Value, listed: u64) -> Value {
+    let mut r = report.clone();
+    r["listed"] = listed.into();
+    r
+}
+
+#[test]
+fn held_page_recovers_when_the_full_text_returns() {
+    let short = "# Noul\n\n## Response\nTemporarily unavailable, please retry later.\n";
+    for back in ["same text", "not modified"] {
+        let path = tmp(&format!("shrink-back-{}", &back[..3]));
+        let jev = Jev::new();
+        let long = format!(
+            "{BODY}{}",
+            "More detail about the noul primitive. ".repeat(40)
+        );
+        jev.set(Some(&long), "v1");
+        jev.sync(&path);
+        jev.set(Some(short), "v2");
+        assert!(jev.sync(&path)["held"].get(URL).is_some());
+        assert_eq!(rows(&path, "SELECT url,1 FROM refdoc_held").len(), 1);
+        let key = if back == "same text" {
+            jev.set(Some(&long), "v1");
+            "identical"
+        } else {
+            jev.set(None, "");
+            "not_modified"
+        };
+        let r = jev.sync(&path);
+        assert_eq!(r[key], 1, "{back}: {r}");
+        assert!(r["held"].as_object().unwrap().is_empty());
+        assert_eq!(rows(&path, "SELECT url,1 FROM refdoc_held"), [], "{back}");
+        rebuild(&path).unwrap();
+        assert_eq!(
+            lookup(&path, "jev", "probability", &[])["hits"][0]["stale"],
+            false,
+            "{back}"
+        );
+    }
+}
+
+#[test]
+fn ripe_holds_are_released_only_after_the_whole_site_was_seen() {
+    let path = tmp("shrink-order");
+    let dx = Directus::new();
+    let paths: Vec<String> = (0..8).map(|i| format!("/guides/p{i}.md")).collect();
+    dx.list(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+    for p in &paths {
+        dx.serve(p, &manual(p), "");
+    }
+    assert_eq!(dx.sync(&path)["added"], 8);
+    let stored = rows(&path, "SELECT url,length(body) FROM pages ORDER BY url");
+    let short = "# Docs\n\nThe documentation is temporarily unavailable, retry later.";
+    // Three pages shrink and stay short for a day: within the limit, they would be accepted.
+    for p in &paths[..3] {
+        dx.serve(p, short, "");
+    }
+    assert_eq!(dx.sync(&path)["held"].as_object().unwrap().len(), 3);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE refdoc_held SET first_seen=first_seen-90000", [])
+        .unwrap();
+    // On the next run three more pages, later in the catalog, are short as well.
+    for p in &paths[3..6] {
+        dx.serve(p, short, "");
+    }
+    let r = dx.sync(&path);
+    assert_eq!(
+        (r["held"].as_object().unwrap().len(), r["changed"].as_i64()),
+        (6, Some(0)),
+        "{r}"
+    );
+    assert!(sync_failed("directus", &r));
+    assert_eq!(
+        rows(&path, "SELECT url,length(body) FROM pages ORDER BY url"),
+        stored
+    );
+    // Back to three short pages: the ripe ones are accepted.
+    for p in &paths[3..6] {
+        dx.serve(p, &manual(p), "");
+    }
+    let r = dx.sync(&path);
+    assert_eq!(
+        (r["held"].as_object().unwrap().len(), r["changed"].as_i64()),
+        (0, Some(3)),
+        "{r}"
+    );
+    assert_eq!(rows(&path, "SELECT url,1 FROM refdoc_held"), []);
+    assert_eq!(
+        rows(&path, "SELECT url,1 FROM pages WHERE error IS NOT NULL"),
+        []
+    );
+}
+
+#[test]
+fn hold_is_dropped_when_the_page_then_fails() {
+    let path = tmp("shrink-error");
+    let jev = Jev::new();
+    jev.set(
+        Some(&format!(
+            "{BODY}{}",
+            "More detail about the noul primitive. ".repeat(40)
+        )),
+        "v1",
+    );
+    jev.sync(&path);
+    jev.set(
+        Some("# Noul\n\n## Response\nTemporarily unavailable, please retry later.\n"),
+        "v2",
+    );
+    assert!(jev.sync(&path)["held"].get(URL).is_some());
+    jev.set(Some("<html>Access denied</html>"), "");
+    assert!(jev.sync(&path)["errors"].get(URL).is_some());
+    assert_eq!(rows(&path, "SELECT url,1 FROM refdoc_held"), []);
+}
+
+#[test]
+fn hold_ends_when_the_page_leaves_the_catalog() {
+    let path = tmp("shrink-unlisted");
+    let jev = Jev::new();
+    jev.set(
+        Some(&format!(
+            "{BODY}{}",
+            "More detail about the noul primitive. ".repeat(40)
+        )),
+        "v1",
+    );
+    jev.sync(&path);
+    jev.set(
+        Some("# Noul\n\n## Response\nTemporarily unavailable, please retry later.\n"),
+        "v2",
+    );
+    assert!(jev.sync(&path)["held"].get(URL).is_some());
+    *jev.index.lock().unwrap() = "- [Other](https://docs.typesafe.ai/primitives/other.md)".into();
+    let other = Jev::new();
+    *other.index.lock().unwrap() = jev.index.lock().unwrap().clone();
+    let fetch = |url: &str, _: &str, _: &str| {
+        if url == catalog("jev") {
+            return ok(&other.index.lock().unwrap(), "");
+        }
+        ok(BODY, "o1")
+    };
+    assert_eq!(
+        sync_site("jev", &path, &fetch, false).unwrap()["unlisted"],
+        1
+    );
+    assert_eq!(rows(&path, "SELECT url,1 FROM refdoc_held"), []);
+}
+
+#[test]
+fn exit_status_separates_page_errors_from_site_failures() {
+    use serde_json::json;
+    let page = |n: usize| -> Value {
+        (0..n)
+            .map(|i| (format!("https://x/{i}.md"), json!("HTTP 503")))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    assert!(!sync_failed("jev", &json!({"errors": {}, "listed": 900})));
+    assert!(
+        !sync_failed("jev", &json!({"errors": page(2), "listed": 900})),
+        "two of 900 pages: a warning"
+    );
+    assert!(
+        !sync_failed("jev", &json!({"errors": page(3), "listed": 20})),
+        "up to three pages tolerated"
+    );
+    assert!(
+        sync_failed("jev", &json!({"errors": page(4), "listed": 20})),
+        "four of 20 pages"
+    );
+    assert!(
+        sync_failed("jev", &json!({"errors": page(19), "listed": 900})),
+        "more than 2%"
+    );
+    assert!(
+        sync_failed("jev", &json!({"errors": page(3), "listed": 3})),
+        "every listed page failed"
+    );
+    assert!(
+        sync_failed(
+            "jev",
+            &json!({"errors": {}, "held": page(19), "listed": 900})
+        ),
+        "mass shrink"
+    );
+    assert!(!sync_failed(
+        "jev",
+        &json!({"errors": {}, "held": page(2), "listed": 900})
+    ));
+    assert!(
+        sync_failed(
+            "jev",
+            &json!({"errors": page(2), "held": page(2), "listed": 20})
+        ),
+        "errors and held pages count together"
+    );
+    assert!(
+        sync_failed("jev", &json!({"errors": {catalog("jev"): "HTTP 500"}})),
+        "catalog error"
+    );
+    assert!(
+        sync_failed(
+            "jev",
+            &json!({"errors": {}, "interrupted": true, "listed": 900})
+        ),
+        "429"
+    );
+    assert!(!sync_has_warnings(&json!({"errors": {}, "held": {}})));
+    assert!(sync_has_warnings(&json!({"errors": page(1), "held": {}})));
+    assert!(sync_has_warnings(&json!({"errors": {}, "held": page(1)})));
 }

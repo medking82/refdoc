@@ -1,6 +1,6 @@
 [package]
 name = "refdoc"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.88"
 description = "Local-first MCP server that searches official developer documentation"

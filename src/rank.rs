@@ -5,15 +5,19 @@ use crate::index::{index_path, ready};
 use crate::text::{camel_split, has_camel, is_stop, raw_tokens, stem, url_words, words};
 use crate::{excerpt, find_all, validate, Hit, Query, CATALOGS, IDENTS, NOTE, SQL_EXACT, SQL_TAIL};
 use anyhow::Result;
-use rusqlite::{params_from_iter, Connection, OpenFlags};
+use rusqlite::{params_from_iter, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// One query word with the stems that count as a match (the word, its synonyms, glossary terms).
 const LEGACY_N: usize = 25;
+const SUMMARY_WEIGHT: f64 = 3.0;
 const PRELIM: usize = 100;
 const MAX_GROUPS: usize = 4;
+/// Sections of one page kept among the sidecar candidates, so a page with hundreds of sections
+/// (a type's whole method list) cannot fill the candidate list by itself.
+const PER_PAGE: usize = 16;
 
 struct Group {
     surface: Vec<String>,
@@ -104,6 +108,8 @@ struct Cand {
     legacy_rank: Option<usize>,
     score: f64,
     cov_all: f64,
+    /// Stems of the page summary (sidecar `summary` column), shared by all its sections.
+    summary: HashSet<String>,
 }
 
 fn fetch(db: &Connection, rowid: i64, product: &str) -> Result<Option<Cand>> {
@@ -136,6 +142,7 @@ fn fetch(db: &Connection, rowid: i64, product: &str) -> Result<Option<Cand>> {
         legacy_rank: None,
         score: 0.0,
         cov_all: 0.0,
+        summary: HashSet::new(),
     }))
 }
 
@@ -212,6 +219,24 @@ fn rare_fts(idx: &Connection, a: &Analysis) -> String {
     fts.join(" OR ")
 }
 
+/// An identifier as a whole token: not glued to a word character on either side, and a flag
+/// (`-X`, `--name`) in its exact case with no further `-` before it. `-n` is not in
+/// `non-negative` or `--name`, and `-x` is not `-X`.
+fn has_ident(text: &str, ident: &str) -> bool {
+    let flag = ident.starts_with('-');
+    let (hay, needle) = if flag {
+        (text.to_string(), ident.to_string())
+    } else {
+        (text.to_lowercase(), ident.to_lowercase())
+    };
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    hay.match_indices(&needle).any(|(at, m)| {
+        let before = hay[..at].chars().next_back();
+        let after = hay[at + m.len()..].chars().next();
+        !before.is_some_and(|c| word(c) || (flag && c == '-')) && !after.is_some_and(word)
+    })
+}
+
 struct Doc {
     title: HashSet<String>,
     path: HashSet<String>,
@@ -247,6 +272,7 @@ fn score(a: &Analysis, c: &mut Cand, d: &Doc) {
     let g = a.groups.len().max(1) as f64;
     let hit = |set: &HashSet<String>, grp: &Group| grp.stems.iter().any(|s| set.contains(s));
     let (mut t, mut p, mut s, mut all, mut b, mut ld) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut sm = 0.0;
     for grp in &a.groups {
         let (ht, hp, hs, hb) = (
             hit(&d.title, grp),
@@ -259,6 +285,7 @@ fn score(a: &Analysis, c: &mut Cand, d: &Doc) {
         s += hs as u8 as f64;
         b += hb as u8 as f64;
         ld += hit(&d.lead, grp) as u8 as f64;
+        sm += hit(&c.summary, grp) as u8 as f64;
         all += (ht || hp || hs || hb) as u8 as f64;
     }
     let (cov_t, cov_p, cov_s, cov_all, cov_b) = (t / g, p / g, s / g, all / g, b / g);
@@ -282,6 +309,7 @@ fn score(a: &Analysis, c: &mut Cand, d: &Doc) {
         + 1.0 * cov_b
         + 3.0 * exact
         + 2.0 * (ld / g)
+        + SUMMARY_WEIGHT * (sm / g)
         + 1.5 * precision * cov_t
         + legacy
         + fts
@@ -323,15 +351,20 @@ fn run_phrase(
     let fts = rare_fts(idx, &a);
     if !fts.is_empty() {
         let mut stmt = idx.prepare_cached(
-            "SELECT rowid FROM idx WHERE idx MATCH ?1 ORDER BY bm25(idx,8.0,5.0,3.0,1.0,0.0) LIMIT 120",
+            "SELECT rowid FROM (SELECT rowid, s, row_number() OVER (PARTITION BY page ORDER BY s, rowid) n \
+             FROM (SELECT rowid, page, bm25(idx,8.0,5.0,3.0,1.0,0.0,0.0,6.0) s FROM idx WHERE idx MATCH ?1)) \
+             WHERE n<=?2 ORDER BY s, rowid LIMIT 120",
         )?;
         let ids: Vec<i64> = stmt
             .query_map(
-                [format!(
-                    "site : \"{}\" AND ({})",
-                    crate::index::site_token(&q.product),
-                    fts
-                )],
+                (
+                    format!(
+                        "site : \"{}\" AND ({})",
+                        crate::index::site_token(&q.product),
+                        fts
+                    ),
+                    PER_PAGE as i64,
+                ),
                 |r| r.get(0),
             )?
             .collect::<std::result::Result<_, _>>()?;
@@ -350,7 +383,13 @@ fn run_phrase(
     // Stage 1 ranks on cheap signals (title, path, section, retrieval ranks); only the best
     // PRELIM candidates pay for body tokenization in stage 2.
     let mut pre: Vec<Cand> = cands.into_values().collect();
+    let mut summary_of = idx.prepare_cached("SELECT summary FROM idx WHERE rowid=?")?;
     for c in pre.iter_mut() {
+        let text: Option<String> = summary_of
+            .query_row([c.rowid], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+        c.summary = stems_of(words(&text.unwrap_or_default()));
         let rough = c.legacy_rank.map_or(0.0, |r| 2.0 / (1.0 + r as f64))
             + c.fts_rank.map_or(0.0, |r| 1.0 / (1.0 + r as f64 / 8.0));
         let tw: HashSet<String> = stems_of(words(&c.title));
@@ -358,7 +397,11 @@ fn run_phrase(
         let m = a
             .groups
             .iter()
-            .filter(|g| g.stems.iter().any(|s| tw.contains(s) || pw.contains(s)))
+            .filter(|g| {
+                g.stems
+                    .iter()
+                    .any(|s| tw.contains(s) || pw.contains(s) || c.summary.contains(s))
+            })
             .count() as f64;
         c.score = rough + 3.0 * m / a.groups.len().max(1) as f64;
     }
@@ -379,9 +422,30 @@ fn run_phrase(
             .total_cmp(&x.0.score)
             .then(x.0.rowid.cmp(&y.0.rowid))
     });
-    let verbatim = |c: &Cand, d: &Doc| {
+    // Several flags in one question (`python -m ... -X`) are often documented in different
+    // sections of one page: the hit must carry at least one, and its page all of them.
+    let mut page_text: HashMap<String, String> = HashMap::new();
+    let mut verbatim = |c: &Cand, d: &Doc| -> Result<bool> {
         let hay = format!("{}\n{}\n{}\n{}", c.url, c.title, c.section, c.body).to_lowercase();
-        a.hard.iter().all(|h| hay.contains(&h.to_lowercase()))
+        let mut hard = a.hard.iter().all(|h| hay.contains(&h.to_lowercase()));
+        // The relaxed rule reads far more text, so it matches strictly (`has_ident`) and the hit's
+        // own section, not the page-wide URL or title, must carry one of the identifiers.
+        let own = format!("{}\n{}", c.section, c.body);
+        if !hard && a.hard.len() > 1 && a.hard.iter().any(|h| has_ident(&own, h)) {
+            if !page_text.contains_key(&c.url) {
+                let text: String = db
+                    .prepare_cached(
+                        "SELECT group_concat(parts.body, char(10)) FROM pages p JOIN blocks b ON b.page=p.rowid \
+                         JOIN parts ON parts.rowid=b.part WHERE p.url=?",
+                    )?
+                    .query_row([&c.url], |r| r.get::<_, Option<String>>(0))?
+                    .unwrap_or_default();
+                page_text.insert(c.url.clone(), text);
+            }
+            let page = &page_text[&c.url];
+            hard = a.hard.iter().all(|h| has_ident(page, h));
+        }
+        Ok(hard
             && a.compounds.iter().all(|(whole, parts)| {
                 hay.contains(whole.as_str())
                     || parts.iter().all(|p| {
@@ -390,13 +454,13 @@ fn run_phrase(
                             || d.section.contains(p)
                             || d.body.contains(p)
                     })
-            })
+            }))
     };
     let needed = if a.groups.len() >= 2 { 0.6 } else { 1.0 };
     let mut seen = HashSet::new();
     let mut hits = Vec::new();
     for (c, d) in list {
-        if c.cov_all + 1e-9 < needed || !verbatim(&c, &d) || !seen.insert(c.url.clone()) {
+        if c.cov_all + 1e-9 < needed || !verbatim(&c, &d)? || !seen.insert(c.url.clone()) {
             continue;
         }
         let stale = c.error || !c.listed || c.expired || c.pending || report_failed;

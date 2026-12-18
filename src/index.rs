@@ -42,7 +42,7 @@ pub fn fingerprint(official: &Connection) -> Result<String> {
         fnv(&mut h, &r.get::<_, i64>(0)?.to_le_bytes());
         fnv(&mut h, r.get::<_, String>(1)?.as_bytes());
     }
-    Ok(format!("v2-{h:016x}"))
+    Ok(format!("v3-{h:016x}"))
 }
 
 static READY: std::sync::Mutex<Option<(std::time::Instant, PathBuf, bool)>> =
@@ -84,16 +84,31 @@ pub fn build(official_path: &Path) -> Result<usize> {
     side.execute_batch(
         "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
          CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-         CREATE VIRTUAL TABLE idx USING fts5(title, path, section, body, site,
-             tokenize='porter unicode61 remove_diacritics 2');",
+         CREATE VIRTUAL TABLE idx USING fts5(title, path, section, body, site, page UNINDEXED,
+             summary, tokenize='porter unicode61 remove_diacritics 2');",
     )?;
+    // A page's summary belongs to every section of it, like its title.
+    let mut summaries: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    {
+        let mut stmt = official.prepare(
+            "SELECT parts.page, parts.section, parts.body FROM parts \
+             WHERE parts.section='' AND substr(parts.body,1,16)='```json metadata'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let s = crate::text::summary(&r.get::<_, String>(1)?, &r.get::<_, String>(2)?);
+            if !s.is_empty() {
+                summaries.entry(r.get(0)?).or_insert(s);
+            }
+        }
+    }
     let tx = side.transaction()?;
     let mut count = 0usize;
     {
         let mut ins =
-            tx.prepare("INSERT INTO idx(rowid,title,path,section,body,site) VALUES(?,?,?,?,?,?)")?;
+            tx.prepare("INSERT INTO idx(rowid,title,path,section,body,site,page,summary) VALUES(?,?,?,?,?,?,?,?)")?;
         let mut stmt = official.prepare(
-            "SELECT parts.rowid, p.site, p.url, parts.title, parts.section, parts.body \
+            "SELECT parts.rowid, p.site, p.url, parts.title, parts.section, parts.body, p.rowid \
              FROM parts JOIN pages p ON p.rowid=parts.page JOIN indexed i ON i.id=p.rowid",
         )?;
         let mut rows = stmt.query([])?;
@@ -113,6 +128,7 @@ pub fn build(official_path: &Path) -> Result<usize> {
                 r.get(4)?,
                 r.get(5)?,
             );
+            let page: i64 = r.get(6)?;
             ins.execute((
                 id,
                 expand_for_index(&title),
@@ -120,6 +136,10 @@ pub fn build(official_path: &Path) -> Result<usize> {
                 expand_for_index(&section),
                 expand_for_index(&body),
                 site_token(&site),
+                page,
+                summaries
+                    .get(&page)
+                    .map_or(String::new(), |s| expand_for_index(s)),
             ))?;
             count += 1;
         }

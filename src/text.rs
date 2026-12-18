@@ -7,7 +7,7 @@ pub const STOP: &[&str] = &[
     "could", "should", "would", "i", "my", "me", "we", "you", "your", "use", "using", "used",
     "get", "make", "into", "than", "then", "so", "if", "there", "about", "up", "out", "any", "all",
     "one", "some", "via", "per", "has", "have", "had", "will", "may", "want", "need", "way",
-    "show",
+    "show", "until",
 ];
 
 pub fn is_stop(w: &str) -> bool {
@@ -120,6 +120,47 @@ pub fn url_words(url: &str) -> Vec<String> {
     let path = url.split("://").nth(1).unwrap_or(url);
     let path = path.split('?').next().unwrap_or(path);
     words(path)
+}
+
+/// A page's one-line summary when its first block is a `json metadata` fence carrying a
+/// `"description"` (Redis command pages): the sentence that says what the page is about, which the
+/// title (`TTL`) does not. Empty for any other block.
+pub fn summary(section: &str, body: &str) -> String {
+    const FENCE: &str = "```json metadata";
+    const KEY: &str = "\"description\": \"";
+    const MAX: usize = 300;
+    if !section.is_empty() || !body.starts_with(FENCE) {
+        return String::new();
+    }
+    let fence = &body[FENCE.len()..];
+    let fence = fence.find("\n```").map_or(fence, |end| &fence[..end]);
+    // Top-level keys start their own line; nested objects sit inside one-line arrays.
+    let Some(value) = fence.lines().find_map(|l| l.trim_start().strip_prefix(KEY)) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return out.chars().take(MAX).collect(),
+            '\\' => match chars.next() {
+                Some('n' | 't' | 'r') => out.push(' '),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(
+                        u32::from_str_radix(&hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or(' '),
+                    );
+                }
+                Some(e) => out.push(e),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]

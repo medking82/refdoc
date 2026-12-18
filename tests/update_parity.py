@@ -58,7 +58,9 @@ for url in sorted(set(rp) | set(pp)):
             print('PAGE', url, '| rust', rp.get(url), '| python', pp.get(url))
 for site in sorted(set(rs) | set(ps)):
     (rc, rr), (pc, pr) = rs[site], ps[site]
-    strip = lambda r: {k: v for k, v in r.items() if k != 'finished'}
+    # held and moved exist only in refdoc (0.1.2). Directus also differs from the Python updater
+    # since 0.1.2 (new catalog URLs, navigation stubs skipped): compare the other sites.
+    strip = lambda r: {k: v for k, v in r.items() if k not in ('finished', 'held', 'moved')}
     if rc != pc or strip(rr) != strip(pr):
         bad += 1
         print('SITE', site, len(rc), len(pc), strip(rr), strip(pr))

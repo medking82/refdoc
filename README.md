@@ -41,6 +41,20 @@ target/release/refdoc query_docs '{"path":"/abs/project","package":"serde","quer
 `refdoc update --status` shows the last run per site; `--failed-only` retries failures;
 `--index-only` rebuilds the search index offline.
 
+Exit status of `refdoc update`: 0 unless a site failed, meaning its catalog could not be read, it
+was cut short by HTTP 429, every listed page failed, or more pages failed or were held (counted together) than a
+hiccup explains (over three and over 2% of its catalog). Fewer print a warning; the stored copies
+stay, are served as `stale` and are retried on the next run. `--strict` exits 1 on any page error
+or held page.
+
+A page that comes back more than 60% shorter is held, not stored: the old text stays (flagged
+`stale`, listed under `held` in `--status`) until the same short text has been served for 20
+hours, then it replaces the old one as a normal change (the text before it is kept in
+`pages.previous`). This is a delay, not proof: a wrong page served unchanged for a day is accepted.
+When more pages of a site are held than the limit above, none is accepted and the site fails
+until the pages recover or someone checks. A held page whose short text keeps changing restarts
+its 20 hours each time and stays held; `--status` lists it.
+
 Environment: `MAGPIE_DOCS_CACHE` (default `~/.cache/magpie-docs`) holds the snapshot, the search
 index and caches; `MAGPIE_DOCS_ROOT` (default `~/github`) bounds which project paths may be read.
 
@@ -51,9 +65,11 @@ Measured on 161 hand-written cases across the 14 products (`tests/eval/`):
 | | Recall@1 | Recall@3 | MRR | false hits |
 |---|---|---|---|---|
 | exact-match baseline | 0.527 | 0.651 | 0.589 | 0/15 |
-| refdoc ranked search | 0.856 | 0.966 | 0.905 | 0/15 |
+| refdoc ranked search (0.1.1) | 0.856 | 0.966 | 0.905 | 0/15 |
+| refdoc 0.1.3, snapshot of 2026-12-18 | 0.877 | 0.979 | 0.927 | 0/15 |
 
-Median query latency on a running server: about 9 ms. See `tests/eval/RESULTS.md` for the method and
+The last row is a later snapshot of the docs, on which the previous release scored 0.856 / 0.959 / 0.902.
+Median query latency on a running server: about 12 ms. See `tests/eval/RESULTS.md` for the method and
 its limits, and `tests/eval/CONTEXT7.md` for why no Context7 comparison is reported.
 
 ## Data and licences
